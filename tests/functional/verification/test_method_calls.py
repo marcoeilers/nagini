@@ -28,6 +28,11 @@ class Class1:
         Ensures(self.c2 is c2)
         self.c2 = c2
 
+    @Pure
+    def stateless(self) -> bool:
+        # Equality is identity (object.__eq__), which does not depend on the state.
+        return True
+
 
 class Class2:
     def __init__(self, c1: Class1) -> None:
@@ -51,6 +56,11 @@ class Class2:
         Ensures(Acc(self.c1))
         Ensures(self.c1 is c1)
         self.c1 = c1
+
+    @Pure
+    def stateless(self) -> bool:
+        # Equality is identity (object.__eq__), which does not depend on the state.
+        return True
 
 
 def chained_calls() -> None:

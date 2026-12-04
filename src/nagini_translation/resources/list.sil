@@ -181,22 +181,31 @@ method list___iter__(self: Ref) returns (_res: Ref)
   inhale false
 }
 
+// Elements of the state of a list: the list itself, and the states of all its
+// non-stateless elements.
+predicate list_state(self: Ref) {
+    issubtype(typeof(self), list(list_arg(typeof(self), 0))) ==>
+      (acc(self.list_acc) &&
+       (forall x: Ref :: { x in self.list_acc } (x in self.list_acc) && !stateless(x) ==> acc(state(x))))
+}
+
+// As in Python, elements are compared using identity first, then __eq__ (which
+// is not reflexive for floats).
+// Note that all unfoldings of state(...) below happen under conditions that
+// determine the type of the unfolded object. Unfolding state for an object of
+// unknown type in a function leads to an exponential number of branches in
+// Silicon.
 function list___eq__(self: Ref, other: Ref): Bool
     decreases _
     requires issubtype(typeof(self), list(list_arg(typeof(self), 0)))
-    requires issubtype(typeof(other), list(list_arg(typeof(other), 0)))
-    requires acc(self.list_acc, wildcard)
-    requires acc(other.list_acc, wildcard)
-    ensures result <==>
-            (list___len__(self) == list___len__(other) &&
-             (forall i: Int :: {self.list_acc[i]} {other.list_acc[i]}
-                               i >= 0 && i < list___len__(self)
-                                ==> object___eq__(self.list_acc[i], other.list_acc[i])))
-    ensures result <==>
-            (list___len__(self) == list___len__(other) &&
-             (forall i: Ref :: {list___getitem__(self, i)} {list___getitem__(other, i)}
-                               issubtype(typeof(i), int()) && int___unbox__(i) >= 0 && int___unbox__(i) < list___len__(self)
-                                ==> object___eq__(list___getitem__(self, i), list___getitem__(other, i))))
+    requires acc(state(self), wildcard)
+    requires !stateless(other) ==> acc(state(other), wildcard)
+    ensures issubtype(typeof(other), list(list_arg(typeof(other), 0))) ==>
+            (result == (unfolding acc(state(self), wildcard) in unfolding acc(state(other), wildcard) in
+              (|self.list_acc| == |other.list_acc| &&
+               (forall i: Int :: { self.list_acc[i] } { other.list_acc[i] }
+                  i >= 0 && i < |self.list_acc| ==>
+                    (self.list_acc[i] == other.list_acc[i] || object___eq__(self.list_acc[i], other.list_acc[i]))))))
 
 function list___sil_seq__(self: Ref): Seq[Ref]
     decreases _

@@ -7,6 +7,7 @@ file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import ast
 import copy
+import logging
 
 from nagini_contracts.contracts import CONTRACT_WRAPPER_FUNCS
 from nagini_translation.lib.constants import (
@@ -30,6 +31,9 @@ from nagini_translation.lib.constants import (
     THREAD_DOMAIN,
     THREAD_POST_PRED,
     THREAD_START_PRED,
+    EQUALITY_STATE_PRED,
+    OBJECT_TYPE,
+    STATELESS_FUNC,
 )
 from nagini_translation.lib.program_nodes import (
     PythonField,
@@ -37,6 +41,7 @@ from nagini_translation.lib.program_nodes import (
     PythonMethod,
     PythonModule,
     PythonType,
+    TypeVar,
     UnionType,
     toposort_classes,
     chain_cond_exp,
@@ -59,7 +64,7 @@ from nagini_translation.lib.util import (
 )
 from nagini_translation.translators.abstract import Context
 from nagini_translation.translators.common import CommonTranslator
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 
 class ContractTranslator(CommonTranslator):
@@ -156,6 +161,11 @@ class ContractTranslator(CommonTranslator):
             return self.translate_may_start(node, args, perm, ctx)
         elif name == 'ThreadPost':
             return self.translate_thread_post(node, args, perm, ctx)
+        elif name == 'state_pred':
+            if len(args) != 1:
+                raise InvalidProgramException(node, 'invalid.contract.call')
+            return self.create_predicate_access(EQUALITY_STATE_PRED, [self.to_ref(args[0], ctx)],
+                                                perm, node, ctx)
         else:
             raise UnsupportedException(node, f'unsupported built-in predicate: {name}')
 
@@ -168,6 +178,18 @@ class ContractTranslator(CommonTranslator):
             perm = self.viper.PermMul(perm, ctx.perm_factor, pos, info)
         pred = self.viper.FieldAccessPredicate(field_acc, perm, pos, info)
         return pred
+
+    def translate_stateless(self, node: ast.Call, ctx: Context) -> StmtsAndExpr:
+        """
+        Translates a call to the Stateless() contract function.
+        """
+        if len(node.args) != 1:
+            raise InvalidProgramException(node, 'invalid.contract.call')
+        stmt, arg = self.translate_expr(node.args[0], ctx, target_type=self.viper.Ref)
+        if stmt:
+            raise InvalidProgramException(node, 'purity.violated')
+        return [], self.viper.FuncApp(STATELESS_FUNC, [arg], self.to_position(node, ctx),
+                                      self.no_info(ctx), self.viper.Bool)
 
     def translate_may_start(self, node: ast.Call, args: List[Expr], perm: Expr,
                             ctx: Context) -> Expr:
@@ -410,6 +432,14 @@ class ContractTranslator(CommonTranslator):
                              self.no_info(ctx))
         return stmt, res
 
+    def _is_overridden_or_overriding(self, func: PythonMethod) -> bool:
+        if func.cls is None:
+            return False
+        if func.overrides is not None:
+            return True
+        return any(func.name in sub.functions for sub in func.cls.all_subclasses
+                   if sub is not func.cls)
+
     def translate_reveal(self, node: ast.Call, ctx: Context) -> StmtsAndExpr:
         """
         Translates a call to the Reveal() contract function.
@@ -424,6 +454,12 @@ class ContractTranslator(CommonTranslator):
             raise InvalidProgramException(node, 'invalid.reveal.no.pure.function')
         if not (isinstance(call_target, PythonMethod) and call_target.opaque):
             raise InvalidProgramException(node, 'invalid.reveal.no.opaque.function')
+        if self._is_overridden_or_overriding(call_target):
+            # All implementations of an overridden function represent a single
+            # function that dispatches on the receiver's type, so revealing one
+            # implementation would be unsound.
+            raise InvalidProgramException(node, 'invalid.reveal.overridden.function',
+                                          'Overridden or overriding functions cannot be revealed.')
 
         stmt, exp_orig = self.translate_expr(node.args[0], ctx)
         exp = self.unwrap(exp_orig)
@@ -496,6 +532,80 @@ class ContractTranslator(CommonTranslator):
                                      [None, None], node, ctx)
         return [], res
 
+    def _check_state_unfold(self, node: ast.Call, pred_call: ast.AST,
+                            target_pred: Optional[PythonMethod], ctx: Context) -> None:
+        """
+        Warns if the state predicate is unfolded for a receiver whose type is not
+        known precisely, i.e., its static type is not specific (e.g. object) and
+        the unfolding is not guarded by an isinstance- or type-check of the
+        receiver. Unfolding the state predicate family then means considering
+        the state predicates of all classes, which (in pure functions in
+        particular) can lead to very bad performance with Silicon.
+        """
+        receiver = None
+        if get_func_name(pred_call) == 'state_pred' and pred_call.args:
+            receiver = pred_call.args[0]
+        elif (isinstance(target_pred, PythonMethod) and isinstance(pred_call, ast.Call) and
+                isinstance(pred_call.func, ast.Attribute)):
+            root = target_pred
+            while root.overrides:
+                root = root.overrides
+            if root.interface and root.sil_name == EQUALITY_STATE_PRED:
+                receiver = pred_call.func.value
+        if receiver is None:
+            return
+        rec_type = self.get_type(receiver, ctx)
+        if (isinstance(rec_type, PythonType) and not isinstance(rec_type, (UnionType, TypeVar)) and
+                rec_type.python_class.name != OBJECT_TYPE):
+            return
+        if self._is_type_guarded(node, receiver, ctx):
+            return
+        type_name = rec_type.name if rec_type else 'unknown'
+        logging.warning('Unfolding the state predicate of {0} (whose type {1} is not specific) '
+                        'may lead to very bad performance with Silicon. Consider guarding the '
+                        'unfolding with isinstance({0}, ...). ({2}@{3})'.format(
+                            ast.unparse(receiver), type_name, ctx.module.file, node.lineno))
+
+    def _is_type_guarded(self, node: ast.AST, receiver: ast.AST, ctx: Context) -> bool:
+        """
+        Checks if the given node occurs in a context that is guarded by an
+        isinstance- or type()-check of the given receiver (syntactically), either
+        in the same expression or statement, or in a precondition of the current
+        function.
+        """
+        rec_dump = ast.dump(receiver)
+
+        def checks_type(guard: ast.AST) -> bool:
+            for sub in ast.walk(guard):
+                if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and
+                        sub.func.id in ('isinstance', 'type') and sub.args and
+                        ast.dump(sub.args[0]) == rec_dump):
+                    return True
+            return False
+
+        child = node
+        parent = getattr(node, '_parent', None)
+        while parent is not None:
+            if (isinstance(parent, ast.Call) and get_func_name(parent) == 'Implies' and
+                    parent.args and parent.args[0] is not child and checks_type(parent.args[0])):
+                return True
+            if (isinstance(parent, (ast.IfExp, ast.If, ast.While)) and parent.test is not child and
+                    checks_type(parent.test)):
+                return True
+            if isinstance(parent, ast.BoolOp) and isinstance(parent.op, ast.And):
+                for value in parent.values:
+                    if value is child:
+                        break
+                    if checks_type(value):
+                        return True
+            child = parent
+            parent = getattr(parent, '_parent', None)
+        if ctx.current_function:
+            for pre, _ in ctx.current_function.precondition:
+                if checks_type(pre):
+                    return True
+        return False
+
     def translate_unfold(self, node: ast.Call, ctx: Context) -> StmtsAndExpr:
         """
         Translates a call to the Unfold() contract function.
@@ -514,6 +624,7 @@ class ContractTranslator(CommonTranslator):
             raise InvalidProgramException(node, 'invalid.contract.call')
         if target_pred and target_pred.contract_only:
             raise InvalidProgramException(node, 'abstract.predicate.fold')
+        self._check_state_unfold(node, pred_call, target_pred, ctx)
         pred_stmt, pred = self.translate_expr(node.args[0], ctx,
                                               self.viper.Bool, True)
         if self._is_family_fold(node):
@@ -545,6 +656,7 @@ class ContractTranslator(CommonTranslator):
             raise InvalidProgramException(node, 'invalid.contract.call')
         if target_pred and target_pred.contract_only:
             raise InvalidProgramException(node, 'abstract.predicate.fold')
+        self._check_state_unfold(node, pred_call, target_pred, ctx)
 
         pred_stmt, pred = self.translate_expr(node.args[0], ctx,
                                               self.viper.Bool, True)
@@ -1229,6 +1341,8 @@ class ContractTranslator(CommonTranslator):
             return self.translate_get_old(node, ctx)
         elif func_name == 'isNaN':
             return self.translate_isNaN(node, ctx)
+        elif func_name == 'Stateless':
+            return self.translate_stateless(node, ctx)
         elif func_name == 'getMethod':
             raise InvalidProgramException(node, 'invalid.get.method.use')
         elif func_name == 'arg':

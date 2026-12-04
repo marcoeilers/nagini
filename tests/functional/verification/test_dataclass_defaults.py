@@ -65,6 +65,8 @@ def test_default_factory_list1() -> None:
     assert len(a.arr) == 1
     assert len(b.arr) == 0
 
+    Fold(state_pred(a.arr))
+    Fold(state_pred(b.arr))
     #:: ExpectedOutput(assert.failed:assertion.false)
     assert a.arr == b.arr
 

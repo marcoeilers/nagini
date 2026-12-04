@@ -1,6 +1,10 @@
 {
 "object": {
     "functions": {
+        "__hash__": {
+            "args": ["object"],
+            "type": "__prim__int"
+        },
         "__bool__": {
             "args": ["object"],
             "type": "__prim__bool"
@@ -12,6 +16,12 @@
         "__cast__": {
             "args": ["PyType", "object"],
             "type": "object"
+        }
+    },
+    "predicates": {
+        "state": {
+            "args": ["object"],
+            "type": "bool"
         }
     },
     "methods": {
@@ -161,6 +171,10 @@
         }
     },
     "functions": {
+        "__eq__": {
+            "args": ["set", "object"],
+            "type": "__prim__bool"
+        },
         "__contains__": {
             "args": ["dict", "object"],
             "type": "__prim__bool"
@@ -210,6 +224,10 @@
         }
     },
     "functions": {
+        "__eq__": {
+            "args": ["dict", "object"],
+            "type": "__prim__bool"
+        },
         "__contains__": {
             "args": ["dict", "object"],
             "type": "__prim__bool"
@@ -241,6 +259,10 @@
 },
 "int": {
     "functions": {
+        "__hash__": {
+            "args": ["int"],
+            "type": "__prim__int"
+        },
         "__bool__": {
             "args": ["int"],
             "type": "__prim__bool"
@@ -371,6 +393,10 @@
 },
 "float": {
     "functions": {
+        "__hash__": {
+            "args": ["float"],
+            "type": "__prim__int"
+        },
         "__create__": {
             "args": ["__prim__int"],
             "type": "float"
@@ -473,6 +499,10 @@
 },
 "bool": {
     "functions": {
+        "__hash__": {
+            "args": ["bool"],
+            "type": "__prim__int"
+        },
         "__unbox__": {
             "args": ["bool"],
             "type": "__prim__bool"
@@ -521,6 +551,10 @@
 },
 "str": {
     "functions": {
+        "__hash__": {
+            "args": ["str"],
+            "type": "__prim__int"
+        },
         "__len__": {
             "args": ["str"],
             "type": "__prim__int"
@@ -576,6 +610,10 @@
 },
 "bytes": {
     "functions": {
+        "__hash__": {
+            "args": ["bytes"],
+            "type": "__prim__int"
+        },
         "__len__": {
             "args": ["bytes"],
             "type": "__prim__int"

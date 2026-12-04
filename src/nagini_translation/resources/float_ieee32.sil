@@ -50,8 +50,18 @@ function float___lt__(self: Ref, other: Ref): Bool
 function float___eq__(self: Ref, other: Ref): Bool
     decreases _
     requires issubtype(typeof(self), float())
-    requires issubtype(typeof(other), float())
-    ensures result == ___float32_eq(float___unbox__(self), float___unbox__(other))
+    ensures issubtype(typeof(other), float()) ==>
+        result == ___float32_eq(float___unbox__(self), float___unbox__(other))
+
+domain HashFloatIEEE {
+    function abstract_hash_float(self: Ref): Int
+}
+
+function float___hash__(self: Ref): Int
+    decreases _
+    requires issubtype(typeof(self), float())
+    ensures issubtype(typeof(self), int()) ==> result == int___hash__(self)
+    ensures !issubtype(typeof(self), int()) ==> result == abstract_hash_float(self)
 
 function float___add__(self: Ref, other: Ref): Ref
     decreases _

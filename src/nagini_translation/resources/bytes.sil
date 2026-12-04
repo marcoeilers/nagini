@@ -31,9 +31,17 @@ function bytes___bool__(self: Ref) : Bool
 function bytes___eq__(self: Ref, other: Ref): Bool
     decreases _
     requires issubtype(typeof(self), bytes())
-    ensures (bytes___val__(self) == bytes___val__(other)) == result
+    ensures issubtype(typeof(other), bytes()) ==> (result == (bytes___val__(self) == bytes___val__(other)))
     ensures result ==> (issubtype(typeof(other), bytes()) && bytes___len__(self) == bytes___len__(other))
-    ensures result == object___eq__(self, other)
+
+domain HashBytes {
+    function abstract_hash_bytes(val: Seq[Ref]): Int
+}
+
+function bytes___hash__(self: Ref): Int
+    decreases _
+    requires issubtype(typeof(self), bytes())
+    ensures result == abstract_hash_bytes(bytes___val__(self))
 
 function bytes___sil_seq__(self: Ref) : Seq[Ref]
     decreases _

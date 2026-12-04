@@ -1433,6 +1433,11 @@ class ExpressionTranslator(CommonTranslator):
         pair_node.end_col_offset = getattr(right_operand, 'end_col_offset', None)
         return pair_node
 
+    def _compares_with_none(self, node: ast.Compare) -> bool:
+        """Checks if one operand of the given (single) comparison is the literal None."""
+        operands = [node.left] + node.comparators
+        return any(isinstance(o, ast.Constant) and o.value is None for o in operands)
+
     def _translate_comparison(self, op: ast.cmpop, left: Expr,
                               left_type: PythonType, right: Expr,
                               right_type: PythonType, node: ast.Compare,
@@ -1445,6 +1450,14 @@ class ExpressionTranslator(CommonTranslator):
             return ([], self.viper.EqCmp(left, right, position, info))
         elif isinstance(op, ast.IsNot):
             return ([], self.viper.NeCmp(left, right, position, info))
+
+        if isinstance(op, (ast.Eq, ast.NotEq)) and self._compares_with_none(node):
+            # The specification of object.__eq__ (which all overrides must satisfy)
+            # says that comparing with None is equivalent to an identity check;
+            # translating it as such avoids requiring permission to the state of
+            # the other operand.
+            cmp = self.viper.EqCmp if isinstance(op, ast.Eq) else self.viper.NeCmp
+            return ([], cmp(left, right, position, info))
 
         # Unbox IntEnum to int
         if left_type.python_class.enum and left_type.python_class.enum_type == INT_TYPE:

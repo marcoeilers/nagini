@@ -6,7 +6,9 @@ from typing import List
 
 
 class Super:
-    pass
+    @Pure
+    def stateless(self) -> bool:
+        return True
 
 
 def test_constr() -> None:
@@ -241,6 +243,8 @@ def test_index() -> None:
 def test_eq1() -> None:
     l1: list[int] = [1,2,3]
     l2: list[int] = [1,2,3]
+    Fold(state_pred(l1))
+    Fold(state_pred(l2))
 
     assert l1 == l2
     #:: ExpectedOutput(assert.failed:assertion.false)
@@ -249,11 +253,17 @@ def test_eq1() -> None:
 def test_eq2() -> None:
     l1: list[int] = [1,2]
     l2: list[int] = [1,2,3]
+    Fold(state_pred(l1))
+    Fold(state_pred(l2))
 
     assert l1 != l2
+    Unfold(state_pred(l1))
     l1.append(3)
+    Fold(state_pred(l1))
     assert l1 == l2
+    Unfold(state_pred(l2))
     l2.append(4)
+    Fold(state_pred(l2))
     #:: ExpectedOutput(assert.failed:assertion.false)
     assert l1 == l2
 

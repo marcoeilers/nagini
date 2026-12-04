@@ -35,7 +35,7 @@ CONTRACT_FUNCS = ['Assume', 'Assert', 'Old', 'Result', 'ResultT', 'Implies', 'Fo
                   'Acc', 'Rd', 'Wildcard', 'Fold', 'Unfold', 'Unfolding', 'Previous',
                   'RaisedException', 'ToSeq', 'ToByteSeq', 'ToMS', 'MaySet', 'MayCreate',
                   'getMethod', 'getArg', 'getOld', 'arg', 'Joinable', 'MayStart', 'Let',
-                  'LowExit', 'Refute', 'isNaN', 'Reveal', 'MarkGhost'] + GHOST_BUILTINS
+                  'LowExit', 'Refute', 'isNaN', 'Reveal', 'MarkGhost', 'Stateless'] + GHOST_BUILTINS
 
 CONTRACT_DECORATORS = ['Pure', 'Opaque', 'Predicate', 'Inline', 'Ghost', 'ContractOnly']
 
@@ -542,6 +542,7 @@ def Opaque(func: T) -> T:
     Decorator to mark pure functions as opaque, meaning that they are treated
     modularly in terms of their specifications, and callers do not get to use
     their implementation unless it is revealed (using Reveal()). It's a no-op.
+    Overridden pure functions and their overrides must be opaque.
     """
     return func
 
@@ -624,6 +625,25 @@ def bytearray_pred(d: object) -> bool:
 def isNaN(f: float) -> bool:
     pass
 
+
+def Stateless(o: object) -> bool:
+    """
+    True iff o is stateless, i.e., an int, bool, str, float or bytes, or a tuple
+    whose elements are all stateless. Stateless objects have no state predicate
+    instance (see state_pred).
+    """
+    pass
+
+
+def state_pred(o: object) -> bool:
+    """
+    Predefined predicate family that represents the permissions to all state
+    of an object that is relevant for its pure functions (in particular __eq__
+    and __hash__). Classes define their part by defining a predicate called
+    'state'; to be used like a normal predicate.
+    """
+    pass
+
 __all__ = [
         'Requires',
         'Ensures',
@@ -684,6 +704,8 @@ __all__ = [
         'MaySet',
         'MayCreate',
         'isNaN',
+        'Stateless',
+        'state_pred',
         'MarkGhost',
         'GInt', 
         'GFloat', 

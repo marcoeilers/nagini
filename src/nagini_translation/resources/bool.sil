@@ -305,7 +305,6 @@ function int___unbox__(box: Ref): Int
     requires issubtype(typeof(box), int())
     ensures typeof(box) == int() ==> __prim__int___box__(result) == box
     ensures issubtype(typeof(box), bool()) ==> __prim__bool___box__(result != 0) == box
-    ensures forall i: Ref :: {object___eq__(box, i), int___unbox__(i)} (object___eq__(box, i) && issubtype(typeof(i), int())) ==> int___unbox__(i) == result
 
 function __prim__bool___box__(prim: Bool): Ref
     decreases _
@@ -322,8 +321,7 @@ function int___eq__(self: Ref, other: Ref): Bool
     decreases _
     requires issubtype(typeof(self), int())
     ensures !(issubtype(typeof(other), int()) || issubtype(typeof(other), float())) ==> !result
-    ensures issubtype(typeof(other), int()) ==> result == int___unbox__(self) == int___unbox__(other)
-    ensures issubtype(typeof(other), int()) ==> result == object___eq__(self, other)
+    ensures issubtype(typeof(other), int()) ==> result == (int___unbox__(self) == int___unbox__(other))
     ensures issubtype(typeof(other), float()) ==> result == float___eq__(self, other)
 
 
@@ -331,9 +329,8 @@ function bool___eq__(self: Ref, other: Ref): Bool
     decreases _
     requires issubtype(typeof(self), bool())
     ensures !issubtype(typeof(other), int()) ==> !result
-    ensures issubtype(typeof(other), bool()) ==> result == bool___unbox__(self) == bool___unbox__(other)
-    ensures issubtype(typeof(other), int()) && !issubtype(typeof(other), bool()) ==> result == int___unbox__(self) == int___unbox__(other)
-    ensures result == object___eq__(self, other)
+    ensures issubtype(typeof(other), bool()) ==> result == (bool___unbox__(self) == bool___unbox__(other))
+    ensures issubtype(typeof(other), int()) && !issubtype(typeof(other), bool()) ==> result == (int___unbox__(self) == int___unbox__(other))
 
 
 function int___ge__(self: Ref, other: Ref): Bool
@@ -467,24 +464,82 @@ function int___byte_bounds__(value: Int): Bool
     0 <= value < 256
 }
 
-domain __ObjectEquality {
-    function object___eq__(Ref, Ref): Bool
+// Equality of arbitrary objects. Calls to __eq__ on receivers whose static type
+// overrides __eq__ are translated to calls to <Class>___eq___extended, which
+// is a copy of <Class>___eq__ that additionally ensures that its result is
+// equal to that of the __eq__ function of the superclass (and thereby, in the
+// end, to that of object___eq__).
+// Stateful objects need permission to their state (the state predicate family,
+// see below) to be compared.
+// Note: this function intentionally does *not* promise symmetry, transitivity
+// or consistency with __hash__, since these properties are currently not checked
+// for user-defined overrides of __eq__.
+function object___eq__(self: Ref, other: Ref): Bool
+    decreases _
+    requires !stateless(self) ==> acc(state(self), wildcard)
+    requires !stateless(other) ==> acc(state(other), wildcard)
+    ensures self == null ==> result == (other == null)
+    ensures other == null ==> result == (self == null)
+    ensures issubtype(typeof(self), int()) && issubtype(typeof(other), int()) ==>
+            result == (int___unbox__(self) == int___unbox__(other))
+    ensures !issubtype(typeof(self), float()) ==> (self == other ==> result)
 
-    axiom {
-        forall o1: Ref, o2: Ref, o3: Ref ::
-            { object___eq__(o1, o2), object___eq__(o2, o3) }
-            { object___eq__(o1, o2), object___eq__(o1, o3) }
-            { object___eq__(o2, o3), object___eq__(o1, o3) }
-            object___eq__(o1, o2) && object___eq__(o2, o3) ==> object___eq__(o1, o3)
-    }
+function object___hash__(self: Ref): Int
+    decreases _
+    requires !stateless(self) ==> acc(state(self), wildcard)
 
-    axiom {
-        forall o1: Ref, o2: Ref :: { object___eq__(o1, o2) }
-            (object___eq__(o1, o2) == object___eq__(o2, o1)) &&
-            (o1 == o2 ==> object___eq__(o1, o2)) &&
-            (((o1 == null) != (o2 == null)) ==> !object___eq__(o1, o2))
-    }
+// Defined as identity for all integers except for -1, which is mapped to -2
+// (-1 signals an error in CPython).
+function int___hash__(self: Ref): Int
+    decreases _
+    requires issubtype(typeof(self), int())
+    ensures result == (int___unbox__(self) == -1 ? -2 : int___unbox__(self))
 
+function bool___hash__(self: Ref): Int
+    decreases _
+    requires issubtype(typeof(self), bool())
+    ensures result == (bool___unbox__(self) ? 1 : 0)
+
+// True iff x has no state that is relevant for its pure functions (in
+// particular __eq__ and __hash__), i.e., iff x needs no state predicate.
+// Whether x has no state, i.e., whether x == y can be evaluated without any
+// permissions. This is the definition for builtin types and None; the translator
+// extends the body with the definitions of stateless in user classes, which take
+// precedence (see create_stateless_function in program.py). Other objects are
+// not stateless (as defined by object.stateless).
+function stateless(x: Ref): Bool
+    decreases _
+{
+    x == null ||
+    issubtype(typeof(x), bool()) || issubtype(typeof(x), int()) ||
+    issubtype(typeof(x), str()) || issubtype(typeof(x), float()) ||
+    issubtype(typeof(x), bytes()) || issubtype(typeof(x), EllipsisType()) ||
+    issubtype(typeof(x), PSeq(PSeq_arg(typeof(x), 0))) ||
+    issubtype(typeof(x), PSet(PSet_arg(typeof(x), 0))) ||
+    issubtype(typeof(x), PMultiset(PMultiset_arg(typeof(x), 0))) ||
+    issubtype(typeof(x), PByteSeq()) ||
+    issubtype(typeof(x), range_0()) ||
+    issubtype(typeof(x), type(object())) ||
+    (issubtype(typeof(x), tuple(tuple_args(typeof(x)))) &&
+      (forall i: Int :: { tuple___getitem__(x, i) }
+        i >= 0 && i < tuple___len__(x) ==> stateless(tuple___getitem__(x, i))))
+}
+
+// Placeholder for the state predicate family; the translator replaces it with
+// the actual family predicate, which consists of the state predicates defined
+// in user classes, the bodies of list_state, set_state, dict_state and
+// tuple_state, and an abstract predicate for all other types.
+predicate state(self: Ref) {
+    true
+}
+
+// Condition under which an object's state is not given by any of the builtin
+// collection state predicates.
+predicate not_collection_type(self: Ref) {
+    !issubtype(typeof(self), list(list_arg(typeof(self), 0))) &&
+    !issubtype(typeof(self), tuple(tuple_args(typeof(self)))) &&
+    !issubtype(typeof(self), dict(dict_arg(typeof(self), 0), dict_arg(typeof(self), 1))) &&
+    !issubtype(typeof(self), set(set_arg(typeof(self), 0)))
 }
 
 function Place___eq__(self: Ref, other: Ref): Bool

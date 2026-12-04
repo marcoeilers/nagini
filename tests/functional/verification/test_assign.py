@@ -6,7 +6,9 @@ from typing import cast, List
 
 
 class A:
-    pass
+    @Pure
+    def stateless(self) -> bool:
+        return True
 
 
 def m() -> None:

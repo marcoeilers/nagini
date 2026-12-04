@@ -19,6 +19,7 @@ from nagini_contracts.obligations import OBLIGATION_CONTRACT_FUNCS
 from nagini_translation.lib.config import obligation_config
 from nagini_translation.lib import silver_nodes as sil
 from nagini_translation.lib.constants import (
+    STATELESS_FUNC,
     BUILTIN_PREDICATES,
     BUILTINS,
     DICT_TYPE,
@@ -159,6 +160,15 @@ class CallTranslator(CommonTranslator):
         len_stmt, len_val = self.get_func_or_method_call(arg_type, '__len__', [target],
                                                          [None], node, ctx)
         return stmt + len_stmt, len_val
+
+    def _translate_hash(self, node: ast.Call, ctx: Context) -> StmtsAndExpr:
+        if len(node.args) != 1:
+            raise InvalidProgramException(node, 'invalid.call')
+        stmt, target = self.translate_expr(node.args[0], ctx)
+        arg_type = self.get_type(node.args[0], ctx).try_box()
+        hash_stmt, hash_val = self.get_func_or_method_call(arg_type, '__hash__', [target],
+                                                           [None], node, ctx)
+        return stmt + hash_stmt, hash_val
 
     def _translate_str(self, node: ast.Call, ctx: Context) -> StmtsAndExpr:
         assert len(node.args) == 1
@@ -689,6 +699,8 @@ class CallTranslator(CommonTranslator):
             return self._translate_type_func(node, ctx)
         elif func_name == 'cast':
             return self._translate_cast_func(node, ctx)
+        elif func_name == 'hash':
+            return self._translate_hash(node, ctx)
         elif func_name == 'bytearray':
             return self._translate_bytearray(node, ctx)
         else:
@@ -793,7 +805,17 @@ class CallTranslator(CommonTranslator):
                                  ctx: Context) -> StmtsAndExpr:
         """Translates a call to a pure method."""
         type = self.translate_type(target.type, ctx)
-        call = self.viper.FuncApp(target.sil_name, args, position,
+        # Dynamically bound calls use the extended version of the function, if any,
+        # which connects it to the function it overrides; statically bound calls
+        # (via super() or the class) use the function itself.
+        name = target.sil_name if self._is_statically_bound(node, ctx) else target.call_name
+        if target.cls and target.name == STATELESS_FUNC and not self._is_statically_bound(node, ctx):
+            # Dynamically bound calls of stateless use the global stateless function,
+            # which dispatches on the receiver's dynamic type.
+            call = self.viper.FuncApp(STATELESS_FUNC, args[:1], position,
+                                      self.no_info(ctx), self.viper.Bool)
+            return arg_stmts, self.to_type(call, type, ctx)
+        call = self.viper.FuncApp(name, args, position,
                                   self.no_info(ctx), type, formal_args)
         if target.module is not target.module.global_module:
             # Mark the current function as depending on the called function. If we're in
@@ -803,6 +825,19 @@ class CallTranslator(CommonTranslator):
             if not target.cls and self.is_main_method(ctx):
                 call = self.wrap_global_defined_check(call, target, ctx.module, node.func, ctx)
         return arg_stmts, call
+
+    def _is_statically_bound(self, node: ast.AST, ctx: Context) -> bool:
+        """
+        Checks if the given call is a call via super() or via a class
+        (e.g. C.f(x)), i.e., not dynamically bound.
+        """
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            return False
+        receiver = node.func.value
+        if (isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name) and
+                receiver.func.id == 'super'):
+            return True
+        return isinstance(self.get_target(receiver, ctx), PythonClass)
 
     def _get_call_target(self, node: ast.Call,
                          ctx: Context) -> Union[PythonClass, PythonMethod]:

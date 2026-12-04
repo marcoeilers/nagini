@@ -32,6 +32,13 @@ from nagini_translation.lib.constants import (
     RESULT_NAME,
     STRING_TYPE,
     VIPER_KEYWORDS,
+    BUILTIN___EQ___FUNCTIONS,
+    BUILTIN___HASH___FUNCTIONS,
+    EQUALITY_STATE_PRED,
+    STATELESS_FUNC,
+    OBJECT_EQ,
+    OBJECT_HASH,
+    OBJECT_TYPE,
 )
 from nagini_translation.lib.io_checkers import IOOperationBodyChecker
 from nagini_translation.lib.typedefs import Expr, Stmt
@@ -1147,6 +1154,9 @@ class PythonMethod(PythonNode, PythonScope, ContainerInterface, PythonStatementC
         self.definition_deps = set()
         self.call_deps = set()
         self.decreases_clauses = []
+        # Name of the extended version of this function (see
+        # _process_pure_override), if any.
+        self.extended_name = None
         self.is_ghost = False # infer
 
     def add_all_call_deps(self, res: Set[Tuple[ast.AST, PythonNode, PythonModule]],
@@ -1162,12 +1172,18 @@ class PythonMethod(PythonNode, PythonScope, ContainerInterface, PythonStatementC
         same for local variables. Also sets the method type and
         checks if this method overrides one from a superclass,
         """
+        is_object_state = (self.interface and self.predicate and self.cls is not None and
+                           self.cls.name == OBJECT_TYPE and self.name == EQUALITY_STATE_PRED)
+        if is_object_state:
+            # The root of the state predicate family has a fixed name (and parameter
+            # name), since it is referenced in the resources.
+            sil_name = EQUALITY_STATE_PRED
         self.sil_name = sil_name
         self.threading_id = self.superscope.get_fresh_name(self.name + "_threading")
         if self.pure:
             self.func_constant = self.superscope.get_fresh_name(self.name)
         for name, arg in self.args.items():
-            arg.process(self.get_fresh_name(name), translator)
+            arg.process(name if is_object_state else self.get_fresh_name(name), translator)
         if self.var_arg:
             self.var_arg.process(self.get_fresh_name(self.var_arg.name),
                                  translator)
@@ -1176,7 +1192,19 @@ class PythonMethod(PythonNode, PythonScope, ContainerInterface, PythonStatementC
                                 translator)
         self.obligation_info = translator.create_obligation_info(self)
         if self.interface:
+            if (self.sil_name in BUILTIN___EQ___FUNCTIONS + BUILTIN___HASH___FUNCTIONS and
+                    self.sil_name not in (OBJECT_EQ, OBJECT_HASH)):
+                # Builtin __eq__ and __hash__ functions get an extended version that
+                # connects them to the corresponding function of the superclass.
+                self.extended_name = self.superscope.get_fresh_name(self.sil_name + '_extended')
             return
+        if self.predicate and self.cls is not None and self.name == EQUALITY_STATE_PRED:
+            # Every class inherits the predicate object.state(self), so a predicate
+            # called state in a class overrides it and must have the same parameters.
+            if len(self.args) != 1 or self.var_arg or self.kw_arg:
+                msg = ('{} overrides object.{}(self) and must have no parameters except '
+                       'self.'.format(self.name, EQUALITY_STATE_PRED))
+                raise InvalidProgramException(self.node, 'invalid.override', msg)
         func_type = self.module.types.get_func_type(self.scope_prefix)
         if self.type is not None:
             self.result = self.node_factory.create_python_var(RESULT_NAME, None,
@@ -1196,6 +1224,15 @@ class PythonMethod(PythonNode, PythonScope, ContainerInterface, PythonStatementC
                                                       'Functions marked to be inlined cannot override other methods.')
             except KeyError:
                 pass
+            if self.overrides is None and self.pure and not self.predicate:
+                # The overridden function may be defined further up in the hierarchy.
+                self.overrides = self.cls.superclass.get_function(self.name)
+        is_stateless = (self.cls is not None and self.name == STATELESS_FUNC and
+                        not self.predicate)
+        if is_stateless:
+            self._check_stateless_definition()
+        elif self.pure and not self.predicate and self.overrides is not None:
+            self._process_pure_override()
         for local in self.locals:
             self.locals[local].process(self.get_fresh_name(local), translator)
         for name in self.special_vars:
@@ -1203,6 +1240,69 @@ class PythonMethod(PythonNode, PythonScope, ContainerInterface, PythonStatementC
                                             translator)
         for try_block in self.try_blocks:
             try_block.process(translator)
+
+    def _check_stateless_definition(self) -> None:
+        """
+        Checks a definition of stateless in a class. Every class inherits
+        object.stateless(self), so such a definition overrides it. The definitions
+        are not connected via extended functions; instead, the global stateless
+        function dispatches on the receiver's dynamic type (see program.py), which
+        is sound because stateless does not depend on the heap. Since overrides do
+        not have to satisfy any contract, they must not declare one.
+        """
+        msg = ('{0} overrides object.{0}(self) and must be a pure, non-opaque '
+               'function with no parameters except self, return type bool, and no '
+               'pre- or postconditions.'.format(STATELESS_FUNC))
+        if (not self.pure or self.opaque or len(self.args) != 1 or self.var_arg or
+                self.kw_arg or self.type is None or self.type.name != 'bool' or
+                self.precondition or self.postcondition or
+                self.method_type != MethodType.normal):
+            raise InvalidProgramException(self.node, 'invalid.override', msg)
+
+    def _process_pure_override(self) -> None:
+        """
+        Checks that overriding the overridden function is allowed, and determines
+        the name of the extended function, a contract-only copy of this function
+        that additionally ensures that its result is the same as that of the
+        overridden function, and is called instead of this function whenever the
+        receiver's static type is this function's class (or a subclass).
+        """
+        overridden = self.overrides
+        if isinstance(overridden, PythonMethod) and overridden.interface:
+            # Do not rely on the sil_name, which may not have been set yet.
+            builtin_name = overridden.cls.name + '_' + overridden.name
+            if builtin_name not in BUILTIN___EQ___FUNCTIONS + BUILTIN___HASH___FUNCTIONS:
+                # Some other builtin functions or methods may be overridden (see
+                # program.py), but their overrides are not connected to them.
+                return
+        if not isinstance(overridden, PythonMethod) or not overridden.pure or overridden.predicate:
+            raise InvalidProgramException(self.node, 'invalid.override')
+        if self._is_property() or overridden._is_property():
+            raise InvalidProgramException(self.node, 'invalid.override')
+        if overridden.interface:
+            pass
+        elif not (self.opaque and overridden.opaque):
+            msg = ('Overridden pure functions and their overrides must be marked as '
+                   '@Opaque.')
+            raise InvalidProgramException(self.node, 'invalid.override.opaque', msg)
+        if self.name in ('__eq__', '__hash__'):
+            expected = ['self', 'other'] if self.name == '__eq__' else ['self']
+            if list(self.args.keys()) != expected:
+                msg = ('Overrides of {} must have exactly the parameters {}.'
+                       .format(self.name, ', '.join(expected)))
+                raise InvalidProgramException(self.node, 'invalid.override', msg)
+        self.extended_name = self.superscope.get_fresh_name(self.sil_name + '_extended')
+
+    def _is_property(self) -> bool:
+        return self.cls is not None and self.cls.fields.get(self.name) is self
+
+    @property
+    def call_name(self) -> str:
+        """
+        The name of the Viper function to call when calling this function on a
+        receiver whose static type is this function's class.
+        """
+        return self.extended_name if self.extended_name else self.sil_name
 
     @property
     def nargs(self) -> int:

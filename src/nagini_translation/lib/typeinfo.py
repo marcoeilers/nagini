@@ -445,6 +445,9 @@ class TypeInfo:
                         relevant_files.append(dep_name)
                 i += 1
             relevant_files = [(name, res_strict.graph[name]) for name in relevant_files]
+            # mypy's type bool, used as the type of generated predicates.
+            bool_info = res_strict.graph['builtins'].tree.names['bool'].node
+            self.bool_type = mypy.types.Instance(bool_info, [])
 
             for name, file_graph in relevant_files:
                 file = file_graph.tree

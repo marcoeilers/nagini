@@ -175,3 +175,49 @@ function dict___sil_seq__(self: Ref): Seq[Ref]
     requires acc(self.dict_acc, wildcard)
     ensures |result| == |self.dict_acc|
     ensures forall c: Ref :: {c in result} c in self.dict_acc <==> c in result
+
+
+// Elements of the state of a set: the set itself, and the states of all its
+// non-stateless elements.
+predicate set_state(self: Ref) {
+    issubtype(typeof(self), set(set_arg(typeof(self), 0))) ==>
+      (acc(self.set_acc) &&
+       (forall x: Ref :: { x in self.set_acc } (x in self.set_acc) && !stateless(x) ==> acc(state(x))))
+}
+
+// Note: this assumes that the elements of each set are pairwise unequal
+// (according to __eq__), which is the case if __eq__ and __hash__ are consistent.
+function set___eq__(self: Ref, other: Ref): Bool
+    decreases _
+    requires issubtype(typeof(self), set(set_arg(typeof(self), 0)))
+    requires acc(state(self), wildcard)
+    requires !stateless(other) ==> acc(state(other), wildcard)
+    ensures issubtype(typeof(other), set(set_arg(typeof(other), 0))) ==>
+            (result == (unfolding acc(state(self), wildcard) in unfolding acc(state(other), wildcard) in
+              (|self.set_acc| == |other.set_acc| &&
+               (forall x: Ref :: { x in self.set_acc }
+                  x in self.set_acc ==>
+                    (exists y: Ref :: { y in other.set_acc } y in other.set_acc && (x == y || object___eq__(x, y)))))))
+
+// Elements of the state of a dict: the dict itself, and the states of all its
+// non-stateless keys and values.
+predicate dict_state(self: Ref) {
+    issubtype(typeof(self), dict(dict_arg(typeof(self), 0), dict_arg(typeof(self), 1))) ==>
+      (acc(self.dict_acc) &&
+       (forall x: Ref :: { x in self.dict_acc } { x in range(self.dict_acc) }
+          (x in self.dict_acc || x in range(self.dict_acc)) && !stateless(x) ==> acc(state(x))))
+}
+
+function dict___eq__(self: Ref, other: Ref): Bool
+    decreases _
+    requires issubtype(typeof(self), dict(dict_arg(typeof(self), 0), dict_arg(typeof(self), 1)))
+    requires acc(state(self), wildcard)
+    requires !stateless(other) ==> acc(state(other), wildcard)
+    ensures issubtype(typeof(other), dict(dict_arg(typeof(other), 0), dict_arg(typeof(other), 1))) ==>
+            (result == (unfolding acc(state(self), wildcard) in unfolding acc(state(other), wildcard) in
+              (|self.dict_acc| == |other.dict_acc| &&
+               (forall x: Ref :: { x in self.dict_acc }
+                  x in self.dict_acc ==>
+                    (exists y: Ref :: { y in other.dict_acc } y in other.dict_acc && (x == y || object___eq__(x, y)) &&
+                       (self.dict_acc[x] == other.dict_acc[y] ||
+                        object___eq__(self.dict_acc[x], other.dict_acc[y])))))))
