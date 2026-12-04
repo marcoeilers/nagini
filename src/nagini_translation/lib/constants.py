@@ -27,7 +27,8 @@ BUILTINS = ['cast',
             'type',
             'list',
             'enumerate',
-            'bytearray']
+            'bytearray',
+            'hash']
 
 EXTENDABLE_BUILTINS = [
     'object',
@@ -40,7 +41,63 @@ EXTENDABLE_BUILTINS = [
 
 THREADING = ['Thread']
 
-BUILTIN_PREDICATES = ['list_pred', 'set_pred', 'dict_pred', 'bytearray_pred', 'MayStart', 'ThreadPost']
+BUILTIN_PREDICATES = ['list_pred', 'set_pred', 'dict_pred', 'bytearray_pred', 'MayStart', 'ThreadPost',
+                      'state_pred']
+
+# Names related to the state predicate family, which contains the permissions
+# relevant for (overridable) pure functions like __eq__ and __hash__.
+EQUALITY_STATE_PRED = 'state'
+STATELESS_FUNC = 'stateless'
+
+# Types whose values are always stateless (used for generated state predicates).
+STATELESS_FIELD_TYPES = ['int', 'bool', 'str', 'float', 'bytes']
+
+# Builtin types whose instances are always stateless (see stateless in bool.sil).
+STATELESS_BUILTIN_TYPES = STATELESS_FIELD_TYPES + ['NoneType', 'EllipsisType', 'range', 'type', 'PSeq', 'PSet',
+                                                   'PMultiset', 'PByteSeq']
+STATE_ABSTRACT_REST = 'state_abstract_rest'
+# Bodies of these predicates (defined in the resources) are conjoined to the
+# body of the state predicate family.
+STATE_PREDS = [
+    'list_state',
+    'set_state',
+    'tuple_state',
+    'dict_state',
+]
+PRED_NOT_COLLECTION_TYPE = 'not_collection_type'
+DEFAULT_STATE_PRED_PYTHON = 'return True'
+
+OBJECT_EQ = 'object___eq__'
+OBJECT_HASH = 'object___hash__'
+BUILTIN___EQ___FUNCTIONS = [
+    'int___eq__',
+    'bool___eq__',
+    'str___eq__',
+    'float___eq__',
+    'bytes___eq__',
+    'list___eq__',
+    'tuple___eq__',
+    'set___eq__',
+    'dict___eq__',
+    'PSeq___eq__',
+    'PSet___eq__',
+    'PMultiset___eq__',
+    'PByteSeq___eq__',
+    'range___eq__',
+    OBJECT_EQ,
+]
+BUILTIN___HASH___FUNCTIONS = [
+    'int___hash__',
+    'bool___hash__',
+    'str___hash__',
+    'float___hash__',
+    'bytes___hash__',
+    'tuple___hash__',
+    OBJECT_HASH,
+]
+ILLEGAL_FUNC_NAMES = [
+    STATELESS_FUNC
+]
 
 FUNCTION_DOMAIN_NAME = 'Function'
 
@@ -150,6 +207,18 @@ INTERNAL_NAMES = [
     'key',
     'guard',
     'value',
+    'Z',
+    'T',
+    'f',
+    'y',
+    EQUALITY_STATE_PRED,
+    PRED_NOT_COLLECTION_TYPE,
+    STATELESS_FUNC,
+    STATE_ABSTRACT_REST,
+    'list_state',
+    'set_state',
+    'tuple_state',
+    'dict_state',
     ASSUMING_FUNC,
     ASSERTING_FUNC
 ]
@@ -224,6 +293,8 @@ VIPER_KEYWORDS = [
 
 LEGAL_MAGIC_METHODS = {
     '__eq__',
+    '__hash__',
+    '__contains__',
     '__ne__',
     '__gt__',
     '__ge__',

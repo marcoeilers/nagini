@@ -70,6 +70,28 @@ class ViperAST:
         self.none = getobject(java, scala, 'None')
         self.chopper = getobject(java, ast.utility.chopper, 'PluginAwareChopper')
 
+    def conditionalize_predicate_permissions(self, program, predicate_names):
+        """
+        Rewrites the bodies of the predicates with the given names in the given
+        program such that accessibility predicates under conditions get
+        conditional permission amounts (e.g. b ==> acc(x.f) becomes
+        acc(x.f, b ? write : none)), using the rewriter Silicon uses for its
+        --conditionalizePermissions option. This avoids branching when such
+        predicates are unfolded (in Silicon). Returns the original program if
+        the rewriter is not available.
+        """
+        try:
+            rewriter = self.jvm.viper.silicon.extensions.ConditionalPermissionRewriter()
+        except Exception:
+            return program
+        rewritten = rewriter.rewrite(program, False)
+        rewritten_preds = {pred.name(): pred for pred in self.to_list(rewritten.predicates())}
+        preds = [rewritten_preds[pred.name()] if pred.name() in predicate_names else pred
+                 for pred in self.to_list(program.predicates())]
+        return self.ast.Program(program.domains(), program.fields(), program.functions(),
+                                self.to_seq(preds), program.methods(), program.extensions(),
+                                program.pos(), program.info(), program.errT())
+
     def is_available(self) -> bool:
         """
         Checks if the Viper AST is available, i.e., silver is on the Java classpath.

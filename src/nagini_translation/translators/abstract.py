@@ -163,8 +163,18 @@ class AbstractTranslator(metaclass=ABCMeta):
         return self.config.method_translator.translate_function(func, ctx)
 
     def translate_predicate_family(self, root: PythonMethod,
-            preds: List[PythonMethod], ctx: Context) -> Tuple[List['ast.silver.Predicate'], List['ast.silver.Method']]:
-        return self.config.pred_translator.translate_predicate_family(root, preds, ctx)
+            preds: List[PythonMethod], ctx: Context, sil_progs=None,
+            all_classes=None) -> Tuple[List['ast.silver.Predicate'], List['ast.silver.Method']]:
+        return self.config.pred_translator.translate_predicate_family(root, preds, ctx, sil_progs,
+                                                                      all_classes)
+
+    def translate_extended_function(self, func: PythonMethod,
+                                    ctx: Context) -> 'silver.ast.Function':
+        return self.config.method_translator.translate_extended_function(func, ctx)
+
+    def translate_extended_builtin_function(self, func: PythonMethod, sil_progs,
+                                            ctx: Context) -> 'silver.ast.Function':
+        return self.config.method_translator.translate_extended_builtin_function(func, sil_progs, ctx)
 
     def translate_operator(self, left: Expr, right: Expr, left_type: PythonType,
                            right_type: PythonType, node: ast.AST,

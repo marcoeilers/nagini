@@ -34,6 +34,11 @@ from nagini_translation.lib.constants import (
     MYPY_SUPERCLASSES,
     OBJECT_TYPE,
     TUPLE_TYPE,
+    BUILTIN___EQ___FUNCTIONS,
+    BUILTIN___HASH___FUNCTIONS,
+    EQUALITY_STATE_PRED,
+    STATELESS_FUNC,
+    STATELESS_FIELD_TYPES,
 )
 from nagini_translation.lib.program_nodes import (
     ContainerInterface,
@@ -357,6 +362,14 @@ class Analyzer(ast.NodeVisitor):
         ctr = 0
         for arg_type in if_method['args']:
             name = 'arg_' + str(ctr)
+            # The receiver and argument of builtin __eq__ and __hash__ functions are
+            # called self and other, since overriding functions must use these names
+            # and the extended functions refer to them.
+            if pure and cls and ctr in (0, 1):
+                sil_name = cls.name + '_' + method_name
+                if (sil_name in BUILTIN___EQ___FUNCTIONS + BUILTIN___HASH___FUNCTIONS or
+                        (predicate and cls.name == OBJECT_TYPE and method_name == EQUALITY_STATE_PRED)):
+                    name = 'self' if ctr == 0 else 'other'
             arg = node_factory.create_python_var(
                 name, None, self.find_or_create_class(arg_type,
                                                       self.module.global_module))
@@ -369,6 +382,7 @@ class Analyzer(ast.NodeVisitor):
             method.generic_type = if_method['generic_type']
         cont = cls if cls else self.module.global_module
         if predicate:
+            method.predicate = True
             cont.predicates[method_name] = method
         elif pure:
             cont.functions[method_name] = method
@@ -736,6 +750,10 @@ class Analyzer(ast.NodeVisitor):
             self.visit(member, node)
         if cls.dataclass and "__init__" not in cls.methods.keys():
             self._add_dataclass_init_method(node)
+        if cls.dataclass and EQUALITY_STATE_PRED not in cls.predicates:
+            self._add_dataclass_state_predicate(node)
+        if cls.dataclass and cls.frozen and STATELESS_FUNC not in cls.functions:
+            self._add_dataclass_stateless_function(node)
 
         self.current_class = old_class
 
@@ -781,6 +799,115 @@ class Analyzer(ast.NodeVisitor):
         node.body.append(function_def)
         self.current_class.implicit_init = True
         return
+
+    def _add_dataclass_state_predicate(self, node: ast.ClassDef) -> None:
+        """
+        Adds the implicit state predicate for dataclasses, which contains the
+        permissions to the (non-frozen) fields and the state of all field values,
+        i.e., for every field f:
+        Acc(self.f) and Implies(not Stateless(self.f), state_pred(self.f))
+        The first part is omitted for frozen dataclasses, whose fields can be read
+        without permission, and the second part for fields whose type is always
+        stateless. Only the first part is part of the generated Python predicate;
+        the second part is added during translation.
+        """
+        assert self.current_class is not None
+        parts: List[ast.expr] = []
+        state_fields: List[str] = []
+        # Add type info for self, as for the properties of frozen dataclasses.
+        prefix = self.module.type_prefix.split('.') if self.module.type_prefix else []
+        prefix.extend([self.current_class.name, EQUALITY_STATE_PRED, 'self'])
+        self_type, _ = self.module.get_type([self.current_class.name, '__init__'], 'self')
+        self.module.types.all_types[tuple(prefix)] = self_type
+        self.module.types.all_types[tuple(prefix[:-1])] = self.module.types.bool_type
+
+        def loc(n: ast.AST) -> ast.AST:
+            n.lineno = node.lineno
+            n.col_offset = 0
+            return n
+
+        def self_attr(name: str) -> ast.expr:
+            return loc(ast.Attribute(self._create_name_ast('self', node), name, ast.Load()))
+
+        for name, field in self.current_class.fields.items():
+            if not self.current_class.frozen:
+                parts.append(loc(ast.Call(self._create_name_ast('Acc', node), [self_attr(name)], [])))
+            field_type = getattr(field, 'type', None)
+            if field_type is not None and field_type.name in STATELESS_FIELD_TYPES:
+                continue
+            # Added by the predicate translator (see translate_predicate_family),
+            # which encodes it with a conditional permission amount.
+            state_fields.append(name)
+        if not parts:
+            body = loc(ast.Constant(True))
+        elif len(parts) == 1:
+            body = parts[0]
+        else:
+            body = loc(ast.BoolOp(ast.And(), parts))
+        ast_arguments = ast.arguments([], [self._create_arg_ast(node, 'self', None)], None,
+                                      [], [], None, [])
+        decorator_list: List[ast.expr] = [self._create_name_ast('Predicate', node)]
+        function_def = ast.FunctionDef(EQUALITY_STATE_PRED, ast_arguments,
+                                       [loc(ast.Return(body))], decorator_list,
+                                       returns=self._create_name_ast('bool', node),
+                                       lineno=node.lineno, col_offset=0)
+        self.visit(function_def, node)
+        self.current_class.predicates[EQUALITY_STATE_PRED].dataclass_state_fields = state_fields
+        node.body.append(function_def)
+
+    def _is_stateless_definition(self, func: PythonMethod) -> bool:
+        """
+        Definitions of stateless in classes (which override object.stateless) are
+        specification-only, like the state predicate, and therefore implicitly ghost.
+        """
+        return func.cls is not None and func.name == STATELESS_FUNC and func.pure
+
+    def _add_dataclass_stateless_function(self, node: ast.ClassDef) -> None:
+        """
+        Adds the implicit definition of stateless for frozen dataclasses: An
+        instance is stateless if the values of all its fields are, i.e.,
+        return Stateless(self.f1) and ... and Stateless(self.fn)
+        where fields whose type is always stateless are omitted.
+        """
+        assert self.current_class is not None
+        prefix = self.module.type_prefix.split('.') if self.module.type_prefix else []
+        prefix.extend([self.current_class.name, STATELESS_FUNC, 'self'])
+        self_type, _ = self.module.get_type([self.current_class.name, '__init__'], 'self')
+        self.module.types.all_types[tuple(prefix)] = self_type
+        self.module.types.all_types[tuple(prefix[:-1])] = self.module.types.bool_type
+
+        def loc(n: ast.AST) -> ast.AST:
+            n.lineno = node.lineno
+            n.col_offset = 0
+            return n
+
+        parts: List[ast.expr] = []
+        field_parts = []
+        for name, field in self.current_class.fields.items():
+            field_type = getattr(field, 'type', None)
+            if field_type is not None and field_type.name in STATELESS_FIELD_TYPES:
+                continue
+            attr = loc(ast.Attribute(self._create_name_ast('self', node), name, ast.Load()))
+            part = loc(ast.Call(self._create_name_ast('Stateless', node), [attr], []))
+            parts.append(part)
+            field_parts.append((field, part))
+        if not parts:
+            body = loc(ast.Constant(True))
+        elif len(parts) == 1:
+            body = parts[0]
+        else:
+            body = loc(ast.BoolOp(ast.And(), parts))
+        ast_arguments = ast.arguments([], [self._create_arg_ast(node, 'self', None)], None,
+                                      [], [], None, [])
+        decorator_list: List[ast.expr] = [self._create_name_ast('Pure', node)]
+        function_def = ast.FunctionDef(STATELESS_FUNC, ast_arguments,
+                                       [loc(ast.Return(body))], decorator_list,
+                                       returns=self._create_name_ast('bool', node),
+                                       lineno=node.lineno, col_offset=0)
+        self.visit(function_def, node)
+        # Used by the translator to simplify the body (see translate_function).
+        self.current_class.functions[STATELESS_FUNC].dataclass_stateless_parts = field_parts
+        node.body.append(function_def)
 
     def _create_arg_ast(self, node, arg: str, type_name: Optional[str] = None) -> ast.arg:
         name_node = None
@@ -900,7 +1027,7 @@ class Analyzer(ast.NodeVisitor):
             func.opaque = self.is_opaque(node)
             func.node = node
             func.superscope = scope_container
-            func.is_ghost = self.defines_ghost(node)
+            func.is_ghost = self.defines_ghost(node) or self._is_stateless_definition(func)
         else:
             pure = is_property_getter or self.is_pure(node)
             opaque = self.is_opaque(node)
@@ -911,7 +1038,7 @@ class Analyzer(ast.NodeVisitor):
             func = self.node_factory.create_python_method(
                 name, node, self.current_class, scope_container, pure,
                 contract_only, self.node_factory, opaque=opaque)
-            func.is_ghost = self.defines_ghost(node)
+            func.is_ghost = self.defines_ghost(node) or self._is_stateless_definition(func)
             if is_property_setter:
                 container[name].setter = func
             else:

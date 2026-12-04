@@ -8,6 +8,12 @@ file, You can obtain one at http://mozilla.org/MPL/2.0/.
 import ast
 
 from nagini_translation.lib.constants import (
+    BUILTIN_PREDICATES,
+    FLOAT_TYPE,
+    EQUALITY_STATE_PRED,
+    STATELESS_BUILTIN_TYPES,
+    STATELESS_FUNC,
+    TUPLE_TYPE,
     END_LABEL,
     ERROR_NAME,
     GLOBAL_VAR_FIELD,
@@ -22,11 +28,15 @@ from nagini_translation.lib.constants import (
 from nagini_translation.lib.program_nodes import (
     GenericType,
     MethodType,
+    OptionalType,
+    PythonClass,
     PythonExceptionHandler,
     PythonMethod,
     PythonModule,
     PythonTryBlock,
     PythonVar,
+    TypeVar,
+    UnionType,
 )
 from nagini_translation.lib.typedefs import (
     DomainFuncApp,
@@ -37,6 +47,7 @@ from nagini_translation.lib.typedefs import (
 )
 from nagini_translation.lib.util import (
     flatten,
+    get_func_name,
     get_body_indices,
     get_parent_of_type,
     get_surrounding_try_blocks,
@@ -46,7 +57,7 @@ from nagini_translation.lib.util import (
 )
 from nagini_translation.translators.abstract import Context
 from nagini_translation.translators.common import CommonTranslator
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 
 class MethodTranslator(CommonTranslator):
@@ -327,6 +338,10 @@ class MethodTranslator(CommonTranslator):
             if stmt:
                 raise InvalidProgramException(post, 'purity.violated')
             posts.append(expr)
+        if self._overrides_eq(func):
+            posts.append(self._create_none_eq_post(func, pos, ctx))
+        if self._overrides_builtin_eq(func):
+            posts.append(self._create_reflexivity_post(func, pos, ctx))
         # Create typeof preconditions
         pres = self._create_typeof_pres(func, False, ctx) + pres
         if func.type.name not in PRIMITIVES:
@@ -337,6 +352,8 @@ class MethodTranslator(CommonTranslator):
             check = self.type_check(result, func.type, res_type_pos, ctx)
             posts = [check] + posts
 
+        if getattr(func, 'dataclass_stateless_parts', None) is not None:
+            self._simplify_dataclass_stateless(func)
         if func.contract_only:
             body = None
         else:
@@ -359,6 +376,323 @@ class MethodTranslator(CommonTranslator):
             annotation = self.no_info(ctx)
         return self.viper.Function(name, args, type, pres, posts, body,
                                    pos, annotation)
+
+    def _simplify_dataclass_stateless(self, func: PythonMethod) -> None:
+        """
+        Simplifies the generated definition of stateless of a frozen dataclass,
+        return Stateless(self.f1) and ... and Stateless(self.fn),
+        by replacing Stateless(self.fi) by its value if that value is the same for
+        all possible values of the field's type. This is sound since the global
+        stateless function dispatches over all classes of the program. It avoids
+        recursion via the stateless function, which the verifier would unroll only
+        once, so that, e.g., a frozen dataclass whose fields are frozen dataclasses
+        with int fields is known to be stateless without further annotations.
+        """
+        kept = []
+        for field, part in func.dataclass_stateless_parts:
+            value = self._static_stateless_type(field.type, frozenset())
+            if value is False:
+                kept = None
+                break
+            if value is None:
+                kept.append(part)
+        ret = func.node.body[-1]
+        assert isinstance(ret, ast.Return)
+        if kept is None or not kept:
+            value = ast.Constant(kept is not None)
+            ast.copy_location(value, ret)
+        elif len(kept) == 1:
+            value = kept[0]
+        else:
+            value = ast.copy_location(ast.BoolOp(ast.And(), kept), ret)
+        ret.value = value
+
+    def _static_stateless_type(self, t, visiting: frozenset) -> Optional[bool]:
+        """
+        Returns the value of stateless for all values of type t, or None if it is
+        not the same for all of them (or not known).
+        """
+        if t is None or isinstance(t, TypeVar):
+            return None
+        if isinstance(t, UnionType):
+            values = {self._static_stateless_type(c, visiting) for c in t.get_types()}
+            if isinstance(t, OptionalType):
+                values.add(True)
+            return values.pop() if len(values) == 1 else None
+        return self._static_stateless_class(t.python_class, visiting)
+
+    def _static_stateless_class(self, cls: PythonClass, visiting: frozenset) -> Optional[bool]:
+        """
+        Returns the value of stateless for all instances of cls (including those
+        of its subclasses), or None if it is not the same for all of them.
+        """
+        if cls in visiting:
+            return None
+        visiting = visiting | {cls}
+        values = set()
+        # The definition that applies to direct instances of cls.
+        current = cls
+        while True:
+            if current is None:
+                values.add(False)  # object.stateless
+                break
+            if not current.interface and STATELESS_FUNC in current.functions:
+                values.add(self._static_stateless_def(current.functions[STATELESS_FUNC],
+                                                      visiting))
+                break
+            if current.interface:
+                if current.name in STATELESS_BUILTIN_TYPES:
+                    values.add(True)
+                    break
+                if current.name == TUPLE_TYPE:
+                    values.add(None)
+                    break
+            current = current.superclass
+        # Definitions in subclasses.
+        for sub in cls.all_subclasses:
+            if sub is not cls and not sub.interface and STATELESS_FUNC in sub.functions:
+                values.add(self._static_stateless_def(sub.functions[STATELESS_FUNC],
+                                                      visiting))
+        return values.pop() if len(values) == 1 else None
+
+    def _static_stateless_def(self, func: PythonMethod, visiting: frozenset) -> Optional[bool]:
+        """
+        Returns the value of the given definition of stateless if it is the same
+        for all receivers, or None.
+        """
+        parts = getattr(func, 'dataclass_stateless_parts', None)
+        if parts is not None:
+            result = True
+            for field, _ in parts:
+                value = self._static_stateless_type(field.type, visiting)
+                if value is False:
+                    return False
+                if value is None:
+                    result = None
+            return result
+        start, end = get_body_indices(func.node.body)
+        body = func.node.body[start:end]
+        if (len(body) == 1 and isinstance(body[0], ast.Return) and
+                isinstance(body[0].value, ast.Constant) and
+                isinstance(body[0].value.value, bool)):
+            return body[0].value.value
+        return None
+
+    def _overrides_eq(self, func: PythonMethod) -> bool:
+        """
+        Checks if func is an __eq__ function that (directly or indirectly)
+        overrides object.__eq__.
+        """
+        return (func.name == '__eq__' and func.overrides is not None and
+                func.extended_name is not None)
+
+    def _overrides_builtin_eq(self, func: PythonMethod) -> bool:
+        """
+        Checks if func is an __eq__ function that (directly or indirectly)
+        overrides object.__eq__, whose specification requires reflexivity
+        (except for floats).
+        """
+        if not self._overrides_eq(func):
+            return False
+        float_class = func.cls.module.global_module.classes.get(FLOAT_TYPE)
+        return float_class is None or not func.cls.issubtype(float_class)
+
+    def _create_reflexivity_post(self, func: PythonMethod, pos: Position,
+                                 ctx: Context) -> Expr:
+        """
+        Creates the postcondition self is other ==> Result() for user-defined
+        __eq__ functions, which is required by the specification of object.__eq__
+        (and thereby checked for every override).
+        """
+        info = self.no_info(ctx)
+        self_arg, other_arg = list(func.args.values())
+        result = self.viper.Result(self.translate_type(func.type, ctx), pos, info)
+        same = self.viper.EqCmp(self_arg.ref(), other_arg.ref(), pos, info)
+        return self.viper.Implies(same, self.to_bool(result, ctx), pos, info)
+
+    def _create_none_eq_post(self, func: PythonMethod, pos: Position,
+                             ctx: Context) -> Expr:
+        """
+        Creates the postcondition other is None ==> Result() == (self is None) for
+        user-defined __eq__ functions, which is required by the specification of
+        object.__eq__ (and thereby checked for every override). Comparisons with
+        None are translated to identity checks, which relies on this property.
+        """
+        info = self.no_info(ctx)
+        self_arg, other_arg = list(func.args.values())
+        result = self.viper.Result(self.translate_type(func.type, ctx), pos, info)
+        null = self.viper.NullLit(pos, info)
+        other_none = self.viper.EqCmp(other_arg.ref(), null, pos, info)
+        self_none = self.viper.EqCmp(self_arg.ref(), null, pos, info)
+        same = self.viper.EqCmp(self.to_bool(result, ctx), self_none, pos, info)
+        return self.viper.Implies(other_none, same, pos, info)
+
+    def _convert_to(self, e: Expr, typ, ctx: Context) -> Expr:
+        if typ == self.viper.Bool:
+            return self.to_bool(e, ctx)
+        if typ == self.viper.Int:
+            return self.to_int(e, ctx)
+        if typ == self.viper.Ref:
+            return self.to_ref(e, ctx)
+        return e
+
+    def _state_pre(self, var: Expr, pos: Position, ctx: Context) -> Expr:
+        """
+        Creates the precondition !stateless(var) ==> acc(state(var), wildcard).
+        """
+        info = self.no_info(ctx)
+        stateless = self.viper.FuncApp(STATELESS_FUNC, [var], pos, info, self.viper.Bool)
+        pred_acc = self.viper.PredicateAccess([var], EQUALITY_STATE_PRED, pos, info)
+        acc = self.viper.PredicateAccessPredicate(pred_acc, self.viper.WildcardPerm(pos, info),
+                                                  pos, info)
+        return self.viper.Implies(self.viper.Not(stateless, pos, info), acc, pos, info)
+
+    def _add_state_pres(self, pres: List[Expr], args: List[Expr], pos: Position,
+                        ctx: Context) -> None:
+        """
+        Adds the state precondition for each argument to pres.
+        """
+        for arg in args:
+            pres.append(self._state_pre(arg, pos, ctx))
+
+    def translate_extended_function(self, func: PythonMethod,
+                                    ctx: Context) -> 'silver.ast.Function':
+        """
+        Creates the extended version of the given overriding function, i.e., a
+        contract-only copy that additionally ensures that its result is equal to
+        that of (the extended version of) the overridden function, and to that of
+        the function itself. Calls on receivers whose static type is the
+        function's class are translated to calls to the extended function.
+        """
+        assert func.extended_name and func.overrides
+        old_contract_only = func.contract_only
+        func.contract_only = True
+        try:
+            translated = self.translate_function(func, ctx)
+        finally:
+            func.contract_only = old_contract_only
+        pos = self.to_position(func.node, ctx)
+        info = self.no_info(ctx)
+        formal_args = self.viper.to_list(translated.formalArgs())
+        args = [arg.localVar() for arg in formal_args]
+        result_type = translated.typ()
+        result = self.viper.Result(result_type, pos, info)
+        posts = self.viper.to_list(translated.posts())
+        # ensures <precondition of overridden> ==> result == overridden(args)
+        overridden = func.overrides
+        overridden_type = self.translate_type(overridden.type, ctx)
+        guard = self._overridden_pre_guard(func, ctx)
+        if guard is not None:
+            super_call = self.viper.FuncApp(overridden.call_name, args, pos, info, overridden_type)
+            equation = self.viper.EqCmp(result, self._convert_to(super_call, result_type, ctx),
+                                        pos, info)
+            posts.append(self.viper.Implies(guard, equation, pos, info))
+        # ensures result == func(args)
+        own_call = self.viper.FuncApp(func.sil_name, args, pos, info, result_type)
+        posts.append(self.viper.EqCmp(result, own_call, pos, info))
+        pres = self.viper.to_list(translated.pres())
+        if overridden.interface:
+            # The equation with the builtin function requires its preconditions, i.e.,
+            # the state of the arguments, which the override itself need not require.
+            self._add_state_pres(pres, args, pos, ctx)
+        return self.viper.Function(func.extended_name, formal_args, result_type,
+                                   pres, posts, None, pos, info)
+
+    def _requires_permissions(self, node: ast.AST, func: PythonMethod, ctx: Context) -> bool:
+        """
+        Checks if the given precondition (of func) contains accessibility
+        predicates or predicate instances.
+        """
+        old_function = ctx.current_function
+        ctx.current_function = func
+        try:
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                name = get_func_name(sub)
+                if name in ('Acc', 'Rd', 'Wildcard') or name in BUILTIN_PREDICATES:
+                    return True
+                try:
+                    target = self.get_target(sub, ctx)
+                except Exception:
+                    target = None
+                if isinstance(target, PythonMethod) and target.predicate:
+                    return True
+            return False
+        finally:
+            ctx.current_function = old_function
+
+    def _overridden_pre_guard(self, func: PythonMethod, ctx: Context) -> Optional[Expr]:
+        """
+        Returns a condition (in terms of func's parameters) that implies that the
+        precondition of the function overridden by func holds, assuming that
+        func's own precondition holds, or None if no such condition can be
+        constructed (since the overridden function requires permissions that func
+        does not require).
+        For builtin overridden functions (__eq__ and __hash__), the extended
+        function additionally requires the state of its arguments (see
+        translate_extended_function), so the guard is trivially true.
+        """
+        overridden = func.overrides
+        pos = self.to_position(func.node, ctx)
+        info = self.no_info(ctx)
+        guard = self.viper.TrueLit(pos, info)
+        if overridden.interface:
+            return guard
+        own_pres = {ast.dump(pre) for pre, _ in func.precondition}
+        pure_pres = []
+        for pre, aliases in overridden.precondition:
+            if self._requires_permissions(pre, overridden, ctx):
+                if ast.dump(pre) not in own_pres:
+                    return None
+            else:
+                pure_pres.append((pre, aliases))
+        old_function = ctx.current_function
+        ctx.current_function = func
+        try:
+            # Parameter types of the overridden function
+            own_args = list(func.args.values())
+            for own_arg, super_arg in list(zip(own_args, overridden.args.values()))[1:]:
+                if super_arg.type.name not in PRIMITIVES:
+                    check = self.type_check(own_arg.ref(), super_arg.type, pos, ctx)
+                    guard = self.viper.And(guard, check, pos, info)
+            for pre, aliases in pure_pres:
+                with ctx.additional_aliases(aliases):
+                    stmt, expr = self.translate_expr(pre, ctx, self.viper.Bool)
+                if stmt:
+                    raise InvalidProgramException(pre, 'purity.violated')
+                guard = self.viper.And(guard, expr, pos, info)
+        finally:
+            ctx.current_function = old_function
+        return guard
+
+    def translate_extended_builtin_function(self, func: PythonMethod, sil_progs,
+                                            ctx: Context) -> 'silver.ast.Function':
+        """
+        Creates the extended version of a builtin __eq__ or __hash__ function,
+        which has the contract of the builtin function, additionally requires
+        the state of its arguments, and ensures that its result is equal to that
+        of (the extended version of) the corresponding function of the
+        superclass.
+        """
+        assert func.extended_name
+        base = sil_progs.findFunction(func.sil_name)
+        pos = base.pos()
+        info = self.no_info(ctx)
+        formal_args = self.viper.to_list(base.formalArgs())
+        args = [arg.localVar() for arg in formal_args]
+        pres = self.viper.to_list(base.pres())
+        self._add_state_pres(pres, args, pos, ctx)
+        posts = self.viper.to_list(base.posts())
+        overridden = func.cls.superclass.get_function(func.name)
+        result_type = base.typ()
+        result = self.viper.Result(result_type, pos, info)
+        super_type = self.translate_type(overridden.type, ctx)
+        super_call = self.viper.FuncApp(overridden.call_name, args, pos, info, super_type)
+        posts.append(self.viper.EqCmp(result, self._convert_to(super_call, result_type, ctx),
+                                      pos, info))
+        return self.viper.Function(func.extended_name, formal_args, result_type, pres, posts,
+                                   None, pos, info)
 
     def extract_contract(self, method: PythonMethod, errorvarname: str,
                          is_constructor: bool,

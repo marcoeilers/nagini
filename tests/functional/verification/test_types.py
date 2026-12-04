@@ -282,6 +282,7 @@ def tester23(t: type) -> None:
 # The mirror image of tester15: a type object on the right hand side of a
 # comparison whose left hand side is not a type.
 def tester24(o: object) -> None:
+    Requires(Implies(not Stateless(o), state_pred(o)))
     b = o == MyClass
 
 

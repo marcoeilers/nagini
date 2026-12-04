@@ -6,11 +6,15 @@ from typing import Dict
 
 
 class Super:
-    pass
+    @Pure
+    def stateless(self) -> bool:
+        return True
 
 
 class Key:
-    pass
+    @Pure
+    def stateless(self) -> bool:
+        return True
 
 
 def test_constr() -> None:

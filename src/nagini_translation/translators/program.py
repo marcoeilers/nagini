@@ -27,11 +27,14 @@ from nagini_translation.lib.constants import (
     NAME_DOMAIN,
     PRIMITIVE_INT_TYPE,
     PRIMITIVES,
+    PRIMITIVE_PREFIX,
     RESULT_NAME,
     THREAD_DOMAIN,
     THREAD_POST_PRED,
     THREAD_START_PRED,
     TYPE_TYPE,
+    EQUALITY_STATE_PRED,
+    STATELESS_FUNC,
 )
 from nagini_translation.lib.jvmaccess import getobject
 from nagini_translation.lib.program_nodes import (
@@ -355,6 +358,91 @@ class ProgramTranslator(CommonTranslator):
         self.info = None
         return mname, result
 
+    def create_pure_override_check(self, method: PythonMethod, sil_progs: Program,
+                                   ctx: Context) -> 'silver.ast.Function':
+        """
+        Creates a Viper function with the contract of the overridden pure function
+        whose body calls the overriding function, to check behavioural subtyping.
+        If the overridden function is a builtin function, its contract is taken
+        from the resources (together with the state preconditions of its extended
+        version).
+        """
+        overridden = method.overrides
+        if len(method.args) != len(overridden.args):
+            raise InvalidProgramException(method.node, 'invalid.override')
+        old_function = ctx.current_function
+        old_class = ctx.current_class
+        old_module = ctx.module
+        pos = self.viper.to_position(method.node, ctx.position, py_node=method)
+        ctx.position.append(('override', pos))
+        self.info = self.viper.SimpleInfo(['behavioural.subtyping'])
+        try:
+            info = self.no_info(ctx)
+            if overridden.interface:
+                base = sil_progs.findFunction(overridden.sil_name)
+                formal_args = self.viper.to_list(base.formalArgs())
+                args = [arg.localVar() for arg in formal_args]
+                pres = self.viper.to_list(base.pres())
+                self.config.method_translator._add_state_pres(pres, args, pos, ctx)
+                # Report violations of the builtin postconditions at the override.
+                posts = [self.viper.And(self.viper.TrueLit(pos, info), post, pos, info)
+                         for post in self.viper.to_list(base.posts())]
+                result_type = base.typ()
+            else:
+                # Check that arg names match and default args are equal
+                default_checks = []
+                for (name1, arg1), (name2, arg2) in zip(method.args.items(),
+                                                        overridden.args.items()):
+                    if name1 != name2:
+                        raise InvalidProgramException(arg1.node, 'invalid.override')
+                    if arg1.default or arg2.default:
+                        if not (arg1.default and arg2.default):
+                            raise InvalidProgramException(arg1.node, 'invalid.override')
+                        error_string = ('"default value matches overridden method '
+                                        'for argument {0}"').format(name1)
+                        check_pos = self.to_position(arg1.node, ctx, error_string)
+                        default_checks.append(self.viper.EqCmp(arg1.default_expr, arg2.default_expr,
+                                                               check_pos, info))
+                ctx.current_class = overridden.cls
+                ctx.module = overridden.module
+                old_contract_only = overridden.contract_only
+                overridden.contract_only = True
+                try:
+                    translated = self.translate_function(overridden, ctx)
+                finally:
+                    overridden.contract_only = old_contract_only
+                formal_args = self.viper.to_list(translated.formalArgs())
+                args = [arg.localVar() for arg in formal_args]
+                pres = self.viper.to_list(translated.pres())
+                posts = self.viper.to_list(translated.posts()) + default_checks
+                result_type = translated.typ()
+            self_var = args[0]
+            has_subtype = self.type_check(self_var, method.cls, pos, ctx, inhale_exhale=False)
+            pres = [has_subtype] + pres
+            if overridden.interface:
+                # (The translated contract of user-defined functions already contains this.)
+                pres = [self.viper.NeCmp(self_var, self.viper.NullLit(pos, info), pos, info)] + pres
+            overridden_node = overridden.node if overridden.node else method.node
+            # Errors are reported at the override, via the overridden function (as for
+            # impure methods); the override itself need not appear among the vias.
+            outer_positions = ctx.position
+            ctx.position = [('overridden method',
+                             self.viper.to_position(overridden_node, [], py_node=method))]
+            try:
+                call = self.viper.FuncApp(method.sil_name, args, self.to_position(method.node, ctx),
+                                          info, self.translate_type(method.type, ctx))
+            finally:
+                ctx.position = outer_positions
+            body = self.config.method_translator._convert_to(call, result_type, ctx)
+            name = ctx.module.get_fresh_name(method.sil_name + '_override_check')
+            return self.viper.Function(name, formal_args, result_type, pres, posts, body, pos, info)
+        finally:
+            ctx.position.pop()
+            self.info = None
+            ctx.current_function = old_function
+            ctx.current_class = old_class
+            ctx.module = old_module
+
     def _create_override_check_body_impure(self, method: PythonMethod,
             has_subtype: Expr, calledname: str,
             args: List[Expr], ctx: Context) -> Tuple[List['ast.LocalVarDecl'],
@@ -546,7 +634,10 @@ class ProgramTranslator(CommonTranslator):
         functions += [
             function
             for function in self.viper.to_list(sil_progs.functions())]
-        predicates += self.viper.to_list(sil_progs.predicates())
+        # The placeholder for the state predicate family is replaced by the
+        # translated family.
+        predicates += [pred for pred in self.viper.to_list(sil_progs.predicates())
+                       if pred.name() != EQUALITY_STATE_PRED]
 
         return domains, predicates, functions, methods
 
@@ -564,6 +655,55 @@ class ProgramTranslator(CommonTranslator):
                 (hasattr(node, 'cls') and node.cls and
                  (node.cls.name + '.' + node.name in selected or node.cls.name in selected))):
             selected_names.append(actual_name)
+
+    def create_stateless_function(self, resource_func: Function,
+                                  user_classes: List[PythonClass],
+                                  ctx: Context) -> Function:
+        """
+        Creates the global stateless function, which dispatches on the dynamic type
+        of its argument: For an instance of a user class that (directly or by
+        inheritance) defines stateless, it is the result of that definition;
+        otherwise, it is the definition for builtin types from the resources.
+        Since stateless does not depend on the heap, this definition can be given
+        globally, so that the verifier always knows the most precise definition
+        for the available type information, unlike for other overridden functions.
+        Classes are ordered such that subclasses come before their superclasses,
+        so the first matching case is the most specific definition.
+        """
+        pos = self.no_position(ctx)
+        info = self.no_info(ctx)
+        arg_decl = self.viper.to_list(resource_func.formalArgs())[0]
+        arg = arg_decl.localVar()
+        body = self.viper.from_option(resource_func.body())
+
+        def depth(cls: PythonClass) -> int:
+            result = 0
+            while cls.superclass:
+                cls = cls.superclass
+                result += 1
+            return result
+
+        defining = [cls for cls in user_classes if STATELESS_FUNC in cls.functions]
+        # Deepest classes are checked first, i.e., end up outermost.
+        for cls in sorted(defining, key=depth):
+            func = cls.functions[STATELESS_FUNC]
+            guard = self.viper.And(
+                self.viper.NeCmp(arg, self.viper.NullLit(pos, info), pos, info),
+                self.type_factory.type_check(arg, cls, pos, ctx), pos, info)
+            func_type = self.translate_type(func.type, ctx)
+            call = self.viper.FuncApp(func.sil_name, [arg], pos, info, func_type)
+            # Compare to True instead of unboxing, since the definition may be
+            # (mutually) recursive with this function, and unboxing would then need
+            # the postcondition of the definition.
+            true_box = self.viper.FuncApp('__prim__bool___box__',
+                                          [self.viper.TrueLit(pos, info)], pos, info,
+                                          self.viper.Ref)
+            call = self.viper.EqCmp(call, true_box, pos, info)
+            body = self.viper.CondExp(guard, call, body, pos, info)
+        return self.viper.Function(STATELESS_FUNC, [arg_decl], self.viper.Bool,
+                                   self.viper.to_list(resource_func.pres()),
+                                   self.viper.to_list(resource_func.posts()), body,
+                                   resource_func.pos(), resource_func.info())
 
     def create_functions_domain(self, constants: List, ctx: Context):
         return self.viper.Domain(FUNCTION_DOMAIN_NAME, constants, [], [],
@@ -1271,19 +1411,6 @@ class ProgramTranslator(CommonTranslator):
                 enum_value_postcond = self.viper.Or(enum_value_postcond, value_check, pos, info)
         postconds.append(enum_value_postcond)
 
-        # Add forall postcondition
-        i_var_use = self.viper.LocalVar('i', self.viper.Ref, pos, info)
-        i_var_decl = self.viper.LocalVarDecl('i', self.viper.Ref, pos, info)
-        obj_eq_check = self.viper.DomainFuncApp('object___eq__', [ref_use, i_var_use], self.viper.Bool, pos, info, '__ObjectEquality')
-        type_check = self.type_factory.type_check(i_var_use, enum, pos, ctx, True)
-        condition = self.viper.And(obj_eq_check, type_check, pos, info)  
-        unbox_apply = self.viper.FuncApp(unbox_func_name, [i_var_use], pos, info, self.viper.Int)
-        unbox_eq = self.viper.EqCmp(unbox_apply, result, pos, info)
-        implication = self.viper.Implies(condition, unbox_eq, pos, info)
-        
-        trigger = self.viper.Trigger([obj_eq_check, unbox_apply], pos, info)
-        forall_postcond = self.viper.Forall([i_var_decl], [trigger], implication, pos, info)
-        postconds.append(forall_postcond)
         
         yield self.viper.Function(unbox_func_name,
                                 [ref_decl], self.viper.Int, preconds, postconds,
@@ -1423,15 +1550,33 @@ class ProgramTranslator(CommonTranslator):
                 for func_name in cls.functions:
                     func = cls.functions[func_name]
                     if func.interface:
+                        if func.extended_name:
+                            # Extended version of a builtin __eq__ or __hash__ function.
+                            functions.append(self.translate_extended_builtin_function(
+                                func, sil_progs, ctx))
                         continue
                     self.track_dependencies(selected_names, selected, func, ctx)
                     functions.append(self.translate_function(func, ctx))
                     func_constants.append(self.translate_function_constant(func, ctx))
-                    if func.overrides and not ((func_name in ('__str__', '__bool__', '__eq__') and
-                                                func.overrides.cls.name == 'object') or
-                                               (func_name in ('__getitem__',) and func.overrides.cls.name == 'dict')):
-                        # We allow overriding certain methods, since the basic versions
-                        # in object are already minimal.
+                    if func.overrides and func.extended_name:
+                        # An override that is connected to the overridden function via
+                        # its extended version; check behavioural subtyping.
+                        extended = self.translate_extended_function(func, ctx)
+                        functions.append(extended)
+                        check = self.create_pure_override_check(func, sil_progs, ctx)
+                        functions.append(check)
+                        for name in (extended.name(), check.name()):
+                            all_names.append(name)
+                            self.track_dependencies(selected_names, selected, func, ctx, name)
+                    elif func_name == STATELESS_FUNC:
+                        # Definitions of stateless are part of the global stateless
+                        # function (see create_stateless_function).
+                        pass
+                    elif func.overrides and not ((func_name in ('__str__', '__bool__') and
+                                                  func.overrides.cls.name == 'object') or
+                                                 (func_name in ('__getitem__',) and func.overrides.cls.name == 'dict')):
+                        # We allow overriding certain builtin functions without
+                        # connecting them, since the basic versions are already minimal.
                         raise InvalidProgramException(func.node,
                                                       'invalid.override')
                 for method_name in cls.methods:
@@ -1522,11 +1667,18 @@ class ProgramTranslator(CommonTranslator):
                     all_names.append(name)
                     self.track_dependencies(selected_names, selected, operation, ctx, name)
 
+        # Classes that are not builtin; used for the state predicate family.
+        user_classes = [cls for module in modules for cls in module.classes.values()
+                        if isinstance(cls, PythonClass) and not cls.interface and
+                        not cls.name.startswith(PRIMITIVE_PREFIX)]
+        family_predicate_names = set()
         for root in predicate_families:
             self.track_dependencies(selected_names, selected, root, ctx)
-            preds, pred_self_framing_checks = self.translate_predicate_family(root, predicate_families[root], ctx)
+            preds, pred_self_framing_checks = self.translate_predicate_family(
+                root, predicate_families[root], ctx, sil_progs, user_classes)
             for pred in preds:
                 pred_name = pred.name()
+                family_predicate_names.add(pred_name)
                 all_names.append(pred_name)
                 self.track_dependencies(selected_names, selected, root, ctx, pred_name)
             for check_method in pred_self_framing_checks:
@@ -1565,6 +1717,8 @@ class ProgramTranslator(CommonTranslator):
 
         converted_sil_progs = self._convert_silver_elements(sil_progs, not ignore_global, ctx)
         s_domains, s_predicates, s_functions, s_methods = converted_sil_progs
+        s_functions = [self.create_stateless_function(f, user_classes, ctx)
+                       if f.name() == STATELESS_FUNC else f for f in s_functions]
         domains += s_domains
         predicates += s_predicates
         functions += s_functions
@@ -1573,6 +1727,10 @@ class ProgramTranslator(CommonTranslator):
         prog = self.viper.Program(domains, fields, functions, predicates,
                                   methods, self.no_position(ctx),
                                   self.no_info(ctx))
+        # Predicate families consist of implications from the receiver's type to
+        # the body for that type; turn those into conditional permissions to avoid
+        # branching on the receiver's type when unfolding them.
+        prog = self.viper.conditionalize_predicate_permissions(prog, family_predicate_names)
 
         chopped_prog = self.viper.chopper.chop(prog, self.viper.to_set(all_used_names))
 

@@ -6,7 +6,9 @@ from typing import Dict, Set
 
 
 class Super:
-    pass
+    @Pure
+    def stateless(self) -> bool:
+        return True
 
 
 def test_dict_constr() -> None:

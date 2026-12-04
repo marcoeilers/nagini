@@ -177,33 +177,36 @@ function tuple___contains__(self: Ref, item: Ref): Bool
     decreases _
     ensures result == item in tuple___val__(self)
 
+// Elements of the state of a tuple: the states of all its non-stateless
+// elements. Tuples whose elements are all stateless are stateless themselves.
+predicate tuple_state(self: Ref) {
+    issubtype(typeof(self), tuple(tuple_args(typeof(self)))) ==>
+      (forall x: Ref :: { x in tuple___val__(self) } (x in tuple___val__(self)) && !stateless(x) ==> acc(state(x)))
+}
+
 function tuple___eq__(self: Ref, other: Ref): Bool
     decreases _
-    ensures result <==>
-            (tuple___len__(self) == tuple___len__(other) &&
-             (forall i: Int :: { tuple___getitem__(self, i) }
-                               { tuple___getitem__(other, i)}
-                               i >= 0 && i < tuple___len__(self)
-                                ==> object___eq__(tuple___getitem__(self, i), tuple___getitem__(other, i))))
-    ensures result <==>
-            (tuple___len__(self) == tuple___len__(other) &&
-             (forall i: Int :: { tuple___getitem__(self, i) }
-                               { tuple___getitem__(other, i)}
-                               i <= -1 && i >= -tuple___len__(self)
-                                ==> object___eq__(tuple___getitem__(self, i), tuple___getitem__(other, i))))
-    ensures result <==>
-            (tuple___len__(self) == tuple___len__(other) &&
-             (forall i: Ref :: { tuple___getitem__(self, int___unbox__(i)) }
-                               { tuple___getitem__(other, int___unbox__(i))}
-                               issubtype(typeof(i), int()) && int___unbox__(i) >= 0 && int___unbox__(i) < tuple___len__(self)
-                                ==> object___eq__(tuple___getitem__(self, int___unbox__(i)), tuple___getitem__(other, int___unbox__(i)))))
-    ensures result <==>
-            (tuple___len__(self) == tuple___len__(other) &&
-             (forall i: Ref :: { tuple___getitem__(self, int___unbox__(i)) }
-                               { tuple___getitem__(other, int___unbox__(i))}
-                               issubtype(typeof(i), int()) && int___unbox__(i) <= -1 && int___unbox__(i) >= -tuple___len__(self)
-                                ==> object___eq__(tuple___getitem__(self, int___unbox__(i)), tuple___getitem__(other, int___unbox__(i)))))
-
+    requires issubtype(typeof(self), tuple(tuple_args(typeof(self))))
+    requires !stateless(self) ==> acc(state(self), wildcard)
+    requires !stateless(other) ==> acc(state(other), wildcard)
+    ensures issubtype(typeof(other), tuple(tuple_args(typeof(other)))) ==>
+            (result == (stateless(self) ?
+              (stateless(other) ? (tuple___len__(self) == tuple___len__(other) &&
+                (forall i: Int :: { tuple___getitem__(self, i) } { tuple___getitem__(other, i) }
+                  i >= 0 && i < tuple___len__(self) ==>
+                    (tuple___getitem__(self, i) == tuple___getitem__(other, i) || object___eq__(tuple___getitem__(self, i), tuple___getitem__(other, i))))) :
+                (unfolding acc(state(other), wildcard) in (tuple___len__(self) == tuple___len__(other) &&
+                (forall i: Int :: { tuple___getitem__(self, i) } { tuple___getitem__(other, i) }
+                  i >= 0 && i < tuple___len__(self) ==>
+                    (tuple___getitem__(self, i) == tuple___getitem__(other, i) || object___eq__(tuple___getitem__(self, i), tuple___getitem__(other, i))))))) :
+              (stateless(other) ? (unfolding acc(state(self), wildcard) in (tuple___len__(self) == tuple___len__(other) &&
+                (forall i: Int :: { tuple___getitem__(self, i) } { tuple___getitem__(other, i) }
+                  i >= 0 && i < tuple___len__(self) ==>
+                    (tuple___getitem__(self, i) == tuple___getitem__(other, i) || object___eq__(tuple___getitem__(self, i), tuple___getitem__(other, i)))))) :
+                (unfolding acc(state(self), wildcard) in unfolding acc(state(other), wildcard) in (tuple___len__(self) == tuple___len__(other) &&
+                (forall i: Int :: { tuple___getitem__(self, i) } { tuple___getitem__(other, i) }
+                  i >= 0 && i < tuple___len__(self) ==>
+                    (tuple___getitem__(self, i) == tuple___getitem__(other, i) || object___eq__(tuple___getitem__(self, i), tuple___getitem__(other, i)))))))))
 
 domain tuple_types {
     function tuple_var(arg0: PyType): PyType

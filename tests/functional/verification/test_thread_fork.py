@@ -30,7 +30,7 @@ def client_fork(t: Thread, b: bool, cell: Cell) -> None:
     Requires(getMethod(t) == Cell.incr)
     Requires(Acc(cell.val))
     Requires(cell is getArg(t, 0))
-    Ensures(getOld(t, arg(0).val) == 12)
+    Ensures(isinstance(getOld(t, arg(0).val), int) and getOld(t, arg(0).val) == 12)
     Ensures(WaitLevel() < Level(t))
     #:: ExpectedOutput(postcondition.violated:insufficient.permission)
     Ensures(Acc(MayStart(t)))
@@ -68,7 +68,7 @@ def client_fork_wrong_old_1(t: Thread, b: bool, cell: Cell) -> None:
     Requires(Acc(cell.val))
     Requires(cell is getArg(t, 0))
     #:: ExpectedOutput(postcondition.violated:assertion.false)
-    Ensures(getOld(t, arg(0).val.val) == 12)
+    Ensures(isinstance(getOld(t, arg(0).val.val), int) and getOld(t, arg(0).val.val) == 12)
     cell.val = 12
     t.start(decr, Cell.incr)
 
@@ -79,7 +79,7 @@ def client_fork_wrong_old_2(t: Thread, b: bool, cell: Cell) -> None:
     Requires(Acc(cell.val))
     Requires(cell is getArg(t, 0))
     #:: ExpectedOutput(postcondition.violated:assertion.false)
-    Ensures(getOld(t, arg(0).val) == 14)
+    Ensures(isinstance(getOld(t, arg(0).val), int) and getOld(t, arg(0).val) == 14)
     cell.val = 12
     t.start(decr, Cell.incr)
 

@@ -763,7 +763,9 @@ class CommonTranslator(AbstractTranslator, metaclass=ABCMeta):
                 actual_arg = self.to_ref(arg, ctx)
             actual_args.append(actual_arg)
         type = self.translate_type(func.type, ctx)
-        sil_name = func.sil_name
+        # Use the extended version of the function if there is one, which
+        # connects it to the overridden function.
+        sil_name = func.call_name
 
         actual_position = position if position else self.to_position(node, ctx)
         call = self.viper.FuncApp(sil_name, actual_args,
@@ -804,14 +806,6 @@ class CommonTranslator(AbstractTranslator, metaclass=ABCMeta):
             return chain_cond_exp(guarded_functions, self.viper, position,
                                   self.no_info(ctx), ctx)
         else:
-            if func_name == '__eq__':
-                func_cls = receiver.get_function(func_name).cls
-                if func_cls.name == OBJECT_TYPE:
-                    assert len(args) == 2
-                    arg1 = self.to_ref(args[0], ctx)
-                    arg2 = self.to_ref(args[1], ctx)
-                    return self.viper.DomainFuncApp('object___eq__', [arg1, arg2], self.viper.Bool, position,
-                                                    self.no_info(ctx), '__ObjectEquality')
             if receiver.python_class.name == FLOAT_TYPE:
                 if ctx.float_encoding is None:
                     import logging

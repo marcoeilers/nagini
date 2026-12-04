@@ -72,7 +72,6 @@ function PByteSeq___eq__(self: Ref, other: Ref): Bool
     requires issubtype(typeof(other), PByteSeq())
     ensures result == (PByteSeq___val__(self) == PByteSeq___val__(other))
     ensures result ==> self == other // extensionality
-    ensures result == object___eq__(self, other)
 
 
 function PByteSeq___sil_seq__(self: Ref): Seq[Ref]

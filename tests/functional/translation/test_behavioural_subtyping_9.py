@@ -5,13 +5,14 @@ from nagini_contracts.contracts import *
 
 
 class Super:
+    @Opaque
     @Pure
     def some_function(self, a: int) -> int:
         return a
 
 
 class Sub(Super):
-
-    @Pure       #:: ExpectedOutput(invalid.program:invalid.override)
+    @Opaque
+    @Pure
     def some_function(self, a: int) -> int:
         return a

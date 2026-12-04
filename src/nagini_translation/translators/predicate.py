@@ -8,9 +8,16 @@ file, You can obtain one at http://mozilla.org/MPL/2.0/.
 import ast
 import copy
 
-from nagini_translation.lib.constants import BOOL_TYPE
+from nagini_translation.lib.constants import (
+    BOOL_TYPE,
+    EQUALITY_STATE_PRED,
+    STATELESS_FUNC,
+    PRED_NOT_COLLECTION_TYPE,
+    STATE_PREDS,
+)
 from nagini_translation.lib.errors import rules
-from nagini_translation.lib.program_nodes import PythonMethod
+from nagini_translation.lib.program_nodes import PythonClass, PythonMethod
+from nagini_translation.lib.typedefs import Expr, Position, Program
 from nagini_translation.lib.util import (
     InvalidProgramException,
     isStr
@@ -64,13 +71,80 @@ class PredicateTranslator(CommonTranslator):
                                     self.to_position(pred.node, ctx),
                                     self.no_info(ctx))
 
+    def _extend_state_family(self, unknown_type_condition: Expr, body: Expr,
+                             preds: List[PythonMethod], sil_progs: Program,
+                             all_classes: List[PythonClass],
+                             ctx: Context) -> Tuple[Expr, Expr]:
+        """
+        Adds the parts specific to the state predicate family to the given
+        condition under which the receiver has an unknown type, and to the
+        given predicate body (see translate_predicate_family).
+        """
+        pos = self.no_position(ctx)
+        info = self.no_info(ctx)
+        self_var = self.viper.LocalVar('self', self.viper.Ref, pos, info)
+        typeof_self = self.type_factory.typeof(self_var, ctx)
+        defining = {pred.cls for pred in preds}
+        for cls in all_classes:
+            if cls in defining:
+                continue
+            # The class inherits its state predicate, so it is not unknown.
+            cls_type = self.type_factory.translate_type_literal(cls, pos, ctx, alias=typeof_self)
+            unknown_type_condition = self.viper.And(unknown_type_condition,
+                                                    self.viper.NeCmp(typeof_self, cls_type, pos, info),
+                                                    pos, info)
+        not_collection = sil_progs.findPredicate(PRED_NOT_COLLECTION_TYPE).body().get()
+        unknown_type_condition = self.viper.And(unknown_type_condition, not_collection, pos, info)
+        for pred_name in STATE_PREDS:
+            pred_body = sil_progs.findPredicate(pred_name).body().get()
+            body = self.viper.And(body, pred_body, pos, info)
+        return unknown_type_condition, body
+
+    def _dataclass_field_state(self, field_name: str, has_type: Expr, pos: Position,
+                               ctx: Context) -> Expr:
+        """
+        Creates the part of the generated state predicate of a dataclass that
+        contains the state of the value of the given field f, i.e.,
+        acc(state(r), !stateless(r) ? write : none) with r = has_type ? self.f : null.
+        Using a conditional permission amount (rather than an implication) avoids
+        branching when the predicate is unfolded; the conditional receiver ensures
+        that the field is only read if self has the dataclass type (and the field
+        permission is available).
+        """
+        info = self.no_info(ctx)
+        self_name = next(iter(ctx.current_function.args.keys()))
+        attr = ast.Attribute(ast.Name(self_name, ast.Load()), field_name, ast.Load())
+        node = ctx.current_function.node
+        for n in (attr, attr.value):
+            n.lineno, n.col_offset = node.lineno, node.col_offset
+            n.end_lineno, n.end_col_offset = node.lineno, node.col_offset
+        stmt, value = self.translate_expr(attr, ctx)
+        assert not stmt
+        receiver = self.viper.CondExp(has_type, value, self.viper.NullLit(pos, info), pos, info)
+        stateless = self.viper.FuncApp(STATELESS_FUNC, [receiver], pos, info, self.viper.Bool)
+        perm = self.viper.CondExp(self.viper.Not(stateless, pos, info),
+                                  self.viper.FullPerm(pos, info), self.viper.NoPerm(pos, info),
+                                  pos, info)
+        loc = self.viper.PredicateAccess([receiver], EQUALITY_STATE_PRED, pos, info)
+        return self.viper.PredicateAccessPredicate(loc, perm, pos, info)
+
     def translate_predicate_family(self, root: PythonMethod,
                                    preds: List[PythonMethod],
-                                   ctx: Context) -> Tuple[List['ast.silver.Predicate'], List['ast.silver.Method']]:
+                                   ctx: Context,
+                                   sil_progs: Program = None,
+                                   all_classes: List[PythonClass] = None
+                                   ) -> Tuple[List['ast.silver.Predicate'], List['ast.silver.Method']]:
         """
         Translates the methods in preds, whose root (which they all override)
         is root, to a family-predicate in Silver.
+
+        The state predicate family (rooted in object.state) is special: Its body
+        additionally contains the bodies of the state predicates of the builtin
+        collections (defined in the resources, see sil_progs), and only objects of
+        types that are neither collections nor any class in all_classes (which
+        all inherit some state predicate) have an abstract state.
         """
+        is_state_family = root.interface and root.sil_name == EQUALITY_STATE_PRED
         no_info = self.no_info(ctx)
         dependencies = {}
         for pred in preds:
@@ -107,6 +181,19 @@ class PredicateTranslator(CommonTranslator):
             if instance.type.name != BOOL_TYPE:
                 raise InvalidProgramException(instance.node,
                                               'invalid.predicate')
+            if instance.interface:
+                # Only object.state, whose body is just true.
+                assert is_state_family and instance is root
+                instance_pos = self.to_position(root.node, ctx)
+                has_type = self.type_factory.type_check(self_var_ref, instance.cls, instance_pos, ctx)
+                implication = self.viper.Implies(has_type, true_lit, instance_pos, no_info)
+                body = self.viper.And(body, implication, instance_pos, no_info) if body else implication
+                instance_type = self.type_factory.translate_type_literal(instance.cls, instance_pos, ctx)
+                type_not_instance = self.viper.NeCmp(self.type_factory.typeof(self_var_ref, ctx),
+                                                     instance_type, instance_pos, no_info)
+                unknown_type_condition = self.viper.And(unknown_type_condition, type_not_instance,
+                                                        unknown_type_pos, no_info)
+                continue
             ctx.current_function = instance
             ctx.module = instance.module
             self.bind_type_vars(instance, ctx)
@@ -146,6 +233,9 @@ class PredicateTranslator(CommonTranslator):
                                                  error_string="isinstance(self, {0})".format(instance.cls.name))
             has_type = self.type_factory.type_check(self_var_ref, instance.cls, instance_type_pos, ctx)
             implication = self.viper.Implies(has_type, current, instance_pos, no_info)
+            for field_name in getattr(instance, 'dataclass_state_fields', []):
+                state_part = self._dataclass_field_state(field_name, has_type, instance_pos, ctx)
+                implication = self.viper.And(implication, state_part, instance_pos, no_info)
             self_var_type_expr = self.type_factory.typeof(self_var_ref, ctx)
             instance_type = self.type_factory.translate_type_literal(instance.cls, instance_pos, ctx,
                                                                      alias=self_var_type_expr)
@@ -169,6 +259,9 @@ class PredicateTranslator(CommonTranslator):
             self.viper.MethodCall(self_frame_method_name, [], [], self.to_position(root.node, ctx), no_info)
         root_pos = self.to_position(root.node, ctx)
         all_preds = []
+        if is_state_family:
+            unknown_type_condition, body = self._extend_state_family(
+                unknown_type_condition, body, preds, sil_progs, all_classes, ctx)
         if not root.contract_only and not (root.name == 'invariant' and root.cls.name == 'Lock'):
             root_pos_with_rule = self.to_position(root.node, ctx, rules=rules.PRED_FAM_FOLD_UNKNOWN_RECEIVER)
             rest_pred_name = root.module.get_fresh_name(root.name + '_abstract_rest')

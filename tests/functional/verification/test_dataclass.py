@@ -12,12 +12,12 @@ class A:
     
     @Pure
     def __eq__(self, other: object) -> bool:
-        Requires(Rd(self.data))
-        Requires(Implies(isinstance(other, A), Rd(cast(A, other).data)))
+        Requires(state_pred(self))
+        Requires(Implies(not Stateless(other), state_pred(other)))
         if not isinstance(other, A):
             return False
         
-        return self.data == other.data
+        return Unfolding(state_pred(self), Unfolding(state_pred(other), self.data == other.data))
 
 @dataclass
 class C:
@@ -79,6 +79,9 @@ def test_eq_1(val: int) -> None:
     a1 = A(val)
     a2 = A(val)
     a3 = A(0)
+    Fold(state_pred(a1))
+    Fold(state_pred(a2))
+    Fold(state_pred(a3))
     
     assert a1 == a2
     
@@ -103,18 +106,20 @@ def test_list_conditions(l: list[int]) -> None:
     Assert(Forall(f.arr, lambda i: 0 <= i and i < 10))
 
 def test_list_eq(left: ListClass, right: ListClass) -> None:
-    Requires(Acc(left.arr) and list_pred(left.arr))
-    Requires(Acc(right.arr) and list_pred(right.arr))
-    Requires(len(left.arr) == len(right.arr))
+    Requires(Acc(left.arr) and state_pred(left.arr))
+    Requires(Acc(right.arr) and state_pred(right.arr))
+    Requires(Unfolding(state_pred(left.arr), Unfolding(state_pred(right.arr),
+        len(left.arr) == len(right.arr))))
 
     #:: ExpectedOutput(assert.failed:assertion.false)
     assert left.arr == right.arr
 
 def test_list_eq_elements(left: ListClass, right: ListClass) -> None:
-    Requires(Acc(left.arr) and list_pred(left.arr))
-    Requires(Acc(right.arr) and list_pred(right.arr))
-    Requires(len(left.arr) == len(right.arr))
-    Requires(Forall(int, lambda i: Implies(0 <= i and i < len(left.arr), left.arr[i] == right.arr[i])))
+    Requires(Acc(left.arr) and state_pred(left.arr))
+    Requires(Acc(right.arr) and state_pred(right.arr))
+    Requires(Unfolding(state_pred(left.arr), Unfolding(state_pred(right.arr),
+        len(left.arr) == len(right.arr) and
+        Forall(int, lambda i: Implies(0 <= i and i < len(left.arr), left.arr[i] == right.arr[i])))))
 
     assert left.arr == right.arr
     #:: ExpectedOutput(assert.failed:assertion.false)
